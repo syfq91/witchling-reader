@@ -6,6 +6,8 @@ For full original documentation, refer to the [upstream README](https://github.c
 
 Optional companion server with OPDS Progression 1.0 & on-demand EPUB optimization: [BookFlow](https://github.com/syfq91/bookflow)
 
+OPDS Progression 1.0 sync is also compatible with the [Jellyfin OPDS plugin fork](https://github.com/syfq91/jellyfin-plugin-opds).
+
 ---
 
 ## Changes in this Fork
