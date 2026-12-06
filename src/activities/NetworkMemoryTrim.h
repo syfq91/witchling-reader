@@ -27,10 +27,12 @@ class GfxRenderer;
 // against a valid baseline rather than stale controller content (X4; no-op on
 // X3).
 //
-// There is no reallocSecondaryBuffer() pairing. Every current caller
-// silentRestart()s on exit, and the reboot rebuilds clean state. If you add a
-// caller that keeps running afterwards, follow the full Scenario 1 procedure in
-// the doc instead of using this helper.
+// There is no reallocSecondaryBuffer() pairing. Every caller reboots on exit on
+// the boards where this released the buffer: directly, or through
+// wifi_session::end() (network/WifiSessionEnd.h), which does so wherever
+// HalCapabilities::restartsAfterWifiSession() says (the PSRAM boards refuse the
+// release). If you add a caller that keeps running afterwards on a C3, follow the
+// full Scenario 1 procedure in the doc instead of using this helper.
 //
 // Idempotent: safe to call again before TLS to drop font cache that status
 // screens repopulated since the first call.
@@ -39,10 +41,12 @@ void trimMemoryForNetworkSession(const GfxRenderer& renderer, const char* logTag
 // trimMemoryForNetworkSession(), then everything else the session will not draw or
 // read again, for a download that needs the heap in one piece: the font manager and
 // the firmware update, whose 16 KB TLS records (or the chunks that replace them) need
-// contiguous blocks the X3 barely has with Wi-Fi up. Both reboot on exit, and so must
-// any new caller: the settings lists of the activities buried below are dropped
-// (ActivityManager::releaseBuriedActivityState()), and so are the loaded SD font and
-// the global bookmark index. The SD font registry stays; the font manager installs
+// contiguous blocks the X3 barely has with Wi-Fi up. On the boards where
+// HalCapabilities::restartsAfterWifiSession() is true, the settings lists of the
+// activities buried below are dropped (ActivityManager::releaseBuriedActivityState())
+// and so is the loaded SD font, so a caller must reboot on exit there, as both do
+// through wifi_session::end(). The other boards keep both: their screens below come
+// back in this boot. The SD font registry stays everywhere; the font manager installs
 // through it. Call it from the current activity, before WiFi comes up and again before
 // the transfer; idempotent.
 void releaseMemoryForDownload(const GfxRenderer& renderer, const char* logTag);

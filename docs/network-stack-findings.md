@@ -101,9 +101,26 @@ callback behaviour, not just the logging.
   alone.
 - **Downloads need memory freed first.** The font and firmware screens call
   `releaseMemoryForDownload()` before Wi-Fi comes up and again before the transfer. On top of the
-  network trim (secondary framebuffer, glyph caches) it unloads a loaded SD font and the global
-  bookmark index, and drops the settings lists of the screens buried below
-  (`ActivityManager::releaseBuriedActivityState`).
+  network trim (secondary framebuffer, glyph caches) it unloads a loaded SD font and drops the
+  settings lists of the screens buried below (`ActivityManager::releaseBuriedActivityState`) on the
+  C3s, which restart after the download. The PSRAM boards keep both: their screens below come back
+  in the same boot (`wifi_session::end()`).
+- **A download on the X4 Pro and the Murphy leaves the heap well above the minimums** (2026-11-27,
+  `perf/wifi-exit-downloads`, internal free / largest block). The lowest free figure of a session
+  was the first manifest fetch: `Min Free` 74,640 B on the X4 Pro, 74,460 B on the Murphy during
+  its German pack. The largest block fell to 42,996 B during every download (63,476 B at rest),
+  against the 24,576 B minimum. Every exit carried on:
+
+  | Exit (log tag) | X4 Pro | Murphy |
+  |---|---|---|
+  | Font Manager from Settings, a hyphenation pack installed (`FONT`) | 129,464 / 42,996, Settings, same row | 127,416 / 42,996, same |
+  | Language picker's pack offer, pack and hyphenation (`FONT`) | 158,592 / 73,716, Settings, the UI in the new language | 155,228 / 69,620, same |
+  | Home's offer (`FONT`) | 159,676 / 61,428, Home | 156,176 / 63,476, Home |
+  | Check for updates, no firmware update (`OTA`) | 137,592 / 61,428, Settings, same row | 138,604 / 63,476, same |
+  | Check for updates' pack update, handed to the Font Manager (`FONT`) | 158,708 / 61,428, Settings | not run |
+
+  Deleting packs in a second session of the same boot carried on too. A book's pack offer was not run: the reader
+  makes none for a book under `/test` (`SerialTestApi::isTestBook()`).
 
 ### WiFi
 
@@ -182,6 +199,134 @@ callback behaviour, not just the logging.
   10 minutes of a failure). The release log says so once per server and clock source:
   `[CLK] TLS host:443: certificate dates not checked (chain and name are): the clock, epoch N, is
   restored from NVS`; `[TLS] Ignoring certificate date error -150 at epoch N` when it mattered.
+
+### Wi-Fi session end after the web server (X4 Pro, Murphy, 2026-11-27)
+
+File Transfer and Calibre Wireless without the restart (`perf/wifi-exit-web-server`), internal free / largest block
+at the session end. Every exit carried on, and `ServerSession` read again what a web session can change:
+
+| Exit (log tag) | X4 Pro | Murphy |
+|---|---|---|
+| File Transfer, a file uploaded and deleted (`WEBACT`) | 168,432 / 65,524, Home | 169,148 / 69,620, Home |
+| The theme and the timezone set through `/api/settings`, a language pack uploaded (`WEBACT`) | 167,540 / 65,524, Home in the new theme, zone and language | 168,444 / 69,620, same |
+| A second session in the same boot (`WEBACT`) | 167,100 / 65,524 | 167,160 / 69,620 |
+| The hotspot, a host joined and served (`WEBACT`) | 161,232 / 65,524, Home; 192.168.4.1 gone at once, a later join worked | 160,988 / 65,524, same |
+| Calibre Wireless, Back (`CAL`) | 163,124 / 65,524, File Transfer on its Calibre row | 163,724 / 65,524, same |
+
+- **The re-read is cheap.** The language took 5 ms (Murphy) to 35 ms (X4 Pro), or 246-277 ms when the uploaded
+  pack was new and its flash slot was built; the UI look and the timezone 0-5 ms, the plugins 4-29 ms, the SD font
+  rediscovery 37-58 ms.
+- A screenshot during File Transfer returns the QR frame on these boards now: their framebuffers stay.
+- **Sleep from a running File Transfer takes the direct sleep path now, and it holds.** With the framebuffers kept,
+  `enterDeepSleep()` no longer restarts into sleep: the sleep path drops the radio, the server screen exits, and the
+  sleep picture is drawn. A long press of Power slept straight from File Transfer joined (X4 Pro, Murphy) and in
+  hotspot mode (X4 Pro); each woke normally on a press, with a clean `CMD:BOOTLOG`.
+
+### Wi-Fi session end on an ESP32-S3 (Picco, 2026-11-27)
+
+Measured for the in-place return after a Wi-Fi screen (`wifi_session::end()`,
+`docs/superpowers/specs/2026-11-26-wifi-exit-without-reboot-design.md`). All figures are the internal heap
+(`MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT`), free / largest block.
+
+- **The first session costs about 18.8 KB once, and it is not a leak.** A heap map (`heap_caps_walk()` plus the
+  task list, throwaway branch `spike/wifi-heap-map`) before Wi-Fi and after each session: 182,452 / 139,252 at
+  boot, 163,636 / 90,100 after one join. 15,184 B of the new blocks are three tasks that start with the first
+  radio-on and are never deleted: lwIP's `tiT` (4,864 B stack block), ESP-IDF's event loop `sys_evt` (4,864) and
+  Arduino's `arduino_events` (4,352), each with a 368 B control block. `esp_netif_deinit()` is not supported, so
+  they live until the next restart by design. The other ~3.5 KB are about 40 small blocks (16-640 B).
+- **The largest block drops by 49 KB because of where those blocks sit.** The three stacks land at the head of the
+  largest free region, and a dozen small long-lived blocks (16-104 B) sit further into it with free gaps between
+  them. The free memory is still there, split up. It does not get worse: the largest block read 90,100 after every
+  later session.
+- **Later sessions keep one 28-byte block each** (32 B with the heap header), a join with an HTTPS request
+  (api.github.com, TLS 1.3) as much as a join alone; the first HTTPS session also kept 224 B once. The 28-byte
+  block's owner is not identified (heap tracing is compiled out). At 32 B a session an S3 needs thousands of
+  sessions in one boot to reach the minimums.
+- **Every migrated screen returned in the same boot**, PR 1 at c49ba72ce:
+
+  | Screen (log tag) | At the session end | Back on |
+  |---|---|---|
+  | Sync Time (`NTP`) | 131,860 / 57,332 | Clock settings |
+  | Detect Timezone (`TZ`) | 131,264 / 53,236 | Clock settings |
+  | Wi-Fi Networks (`SET`) | 133,080 / 57,332 | Settings, same tab |
+  | Weather (`WEATHER`) | 162,704 / 57,332 | Home |
+  | KOReader account check (`KOAuth`) | 130,456 / 59,380 | KOReader settings, Settings below |
+  | KOReader sync from a book (`KOSync`) | 163,012 / 59,380 | the book, same page |
+  | OPDS browser (`OPDS`) | 163,708 / 90,100 | File Transfer, OPDS row |
+  | Join backed out, then OPDS from the mode picker (`NETMODE`) | 161,020 / 86,004 | the OPDS browser |
+
+  Five KOReader syncs in a row ended at 163,012, 162,912, 162,888, 162,868 and 162,828, the largest block at
+  59,380 each time, and a Weather join after them fetched normally. The lowest readings (130,456 free, 53,236
+  largest) are about twice the minimums (67,584 / 24,576).
+- **The three ways out that still restart behaved.** Weather left while the background sync worker held the radio
+  logged `the background sync holds the radio; restarting` and restarted to Home with no panic. A long press of
+  Power on Detect Timezone with the radio up went to sleep without a restart or a second teardown, and woke
+  normally. A test build with the free minimum at 500,000 logged `[ERR] ... under the minimums 500000/24576;
+  restarting` and restarted into Clock settings.
+
+### Wi-Fi session end on the X4 Pro and the Murphy (2026-11-27)
+
+PR 1's screens on two more PSRAM boards, master ade8ab0ef, internal free / largest block at the session end. Boot
+baselines: X4 Pro 192,324 / 147,444, Murphy 192,736 / 147,444. Every screen carried on and landed where its ordinary
+exit leads; no panic in any log or in `CMD:BOOTLOG`.
+
+| Screen (log tag) | X4 Pro | Murphy |
+|---|---|---|
+| Sync Time (`NTP`), the boot's first session | 137,336 / 63,476 | 138,512 / 63,476 |
+| Detect Timezone (`TZ`) | 136,772 / 63,476 | 137,668 / 63,476 (first of five) |
+| Wi-Fi Networks (`SET`) | 138,312 / 63,476 | 138,096 / 61,428 |
+| Weather's city search (`SET`) | 138,580 / 63,476 | 139,472 / 63,476 |
+| Weather, joined (`WEATHER`) | 167,640 / 63,476 | 167,564 / 63,476 |
+| KOReader sync from a book (`KOSync`) | 168,416 / 63,476 | not run: no account |
+| KOReader account check (`KOAuth`) | 135,256 / 49,140, Settings | 148,124 / 63,476, from the reader menu's setup row: back on KOReader settings over the book, then the menu with its Sync tab rebuilt |
+
+- **Five KOReader syncs in a row on the X4 Pro** ended at 168,192, 168,168, 168,104, 168,124 and 168,096, the largest
+  block at 63,476 each time: about 24 B a session. A Sync Time after them joined and synced. The book's first page
+  after each in-place sync refreshed HALF (`openBook()`, 50ed9230f).
+- **Five Detect Timezone runs in a row on the Murphy kept about 545 B a session:** 137,668, 137,116, 136,584,
+  136,024, 135,492, and Clock settings' heap fell 138,404 to 135,340 over the five. Each run makes two TLS requests
+  to two hosts. What keeps the memory is not identified (future_work, wifi-session-end). The largest block fell to
+  61,428 from the fourth run, whose handshake was TLS 1.2 / SECP521R1, and read 63,476 again after the next screen.
+- **The worker busy at a screen's exit did not reproduce through the UI.** The worker's push took 4.2-6 s, and the
+  shortest way through the screens to a Wi-Fi screen's exit 3-7 s, because each screen change waits for the previous
+  render pass (1.2-1.7 s on the X4 Pro's panel). Six tries; each time the worker had finished first.
+- **Opening Wi-Fi Networks during a background push cut the push off** (X4 Pro): the picker's scan disconnected
+  the worker while it associated (`reason=8 ASSOC_LEAVE`), its auto-connect timed out 10 s later, and that push
+  was lost. Older than the session end. The picker now waits for the worker first
+  (`background_sync::waitBeforeRadioUse()`).
+- During sessions that overlapped the worker the X4 Pro's largest block read 45,044 at its lowest, above the 24,576
+  minimum.
+- **After the leftovers** (`fix/wifi-session-leftovers`), on both boards: a global action (Go Home, from a bound
+  gesture) taken over Wi-Fi Networks, Weather's city search or Sync Time's join screen logged `[ACT] The screens left
+  the radio up; ending the session` and `Session end [ACT] ... -> carry on` (169,016-170,164 free), landed on Home,
+  and a later join worked. A serial `BTN:BACK:LONG` cannot stand in for a bound key: it arrives as a plain Back. On
+  the X4 Pro, Wi-Fi Networks and Sync Time opened during a background push logged `Waiting for the background sync
+  before using the radio`, and the push finished (HTTP 200) before the screen joined.
+
+### Wi-Fi session end on a C3 without the restart: the restart stays (X3 spike, 2026-11-27)
+
+Could the C3s carry on too? A throwaway build (`spike/c3-wifi-carry-on`, master plus #942-#944, never merged) took
+the secondary framebuffer back at every session end (`reallocSecondaryBuffer()`, 52,272 B on the X3), carried on
+when that worked and restarted when it did not. Internal free / largest block at the session end:
+
+- **The buffer mostly cannot come back.** In 7 of 14 session ends the largest block was 27,636-45,044 B, short of
+  the buffer, and the re-allocation failed: the first KOReader sync from Home, Sync Time, Weather, Wi-Fi Networks,
+  the account check, the Font Manager. The long-lived blocks a session leaves land inside the 52 KB the trim freed.
+- **When it does, too little is left for Wi-Fi.** Six carried on (from 53-65 KB in one block). Five kept
+  54,644-60,856 free with a largest block of 14,324-25,588 B, and the third KOReader sync in such a boot was refused:
+  `Insufficient contiguous heap for TLS: 22516 available, 26624 required`. The sixth, a Sync Time, carried on into
+  Clock settings at 21,176 / 6,644. File Transfer, the fourteenth, restarts regardless.
+- **The reader held up after a carry-on**: ten pages with a chapter crossing, a second book with pictures, eight
+  section builds with `failedAlloc=0`, anti-aliasing on, at 44-45 KB free and a 22,516 B largest block (38,900 B in
+  the same book after a restart).
+- **The S3 minimums are no rule for a C3.** They said carry on at every failed re-allocation (free reads high with
+  the buffer out) and restart at every successful one.
+- File Transfer releases both framebuffers, so it restarts on a C3 in any case.
+
+So the C3s keep restarting after every Wi-Fi session (`HalCapabilities::restartsAfterWifiSession()`). Not tried:
+carrying on without the secondary buffer, which leaves the reader without anti-aliasing, the next-page pre-render
+and the background builds; and starting the network tasks at boot, before the framebuffers
+(future_work, wifi-session-end).
 
 ## Retired hypotheses
 

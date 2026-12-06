@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "ButtonEventManager.h"
 #include "CrossPointSettings.h"
 #include "activities/ActivityResult.h"
 #include "components/UITheme.h"
@@ -255,8 +256,29 @@ void DictionaryDefinitionActivity::loop() {
     return;
   }
 
-  buttonNavigator.onNext([this] { nextPage(); });
-  buttonNavigator.onPrevious([this] { previousPage(); });
+  for (const MappedInputManager::Button button : ButtonNavigator::getNextButtons()) pageWith(button, true);
+  for (const MappedInputManager::Button button : ButtonNavigator::getPreviousButtons()) pageWith(button, false);
+}
+
+void DictionaryDefinitionActivity::pageWith(const MappedInputManager::Button button, const bool pointsOn) {
+  bool on = pointsOn;
+  switch (ButtonEventManager::keyShortAction(button)) {
+    case CrossPointSettings::BTN_PAGE_FORWARD:
+      on = true;
+      break;
+    case CrossPointSettings::BTN_PAGE_BACK:
+      on = false;
+      break;
+    default:
+      break;
+  }
+  buttonNavigator.onPressAndContinuous({button}, [this, on] {
+    if (on) {
+      nextPage();
+    } else {
+      previousPage();
+    }
+  });
 }
 
 void DictionaryDefinitionActivity::nextPage() {
@@ -275,8 +297,9 @@ void DictionaryDefinitionActivity::previousPage() {
 
 // Power set to turn pages turned them in the book but did nothing here: a reader-scoped action
 // reaches no screen but the reader, and the raw Power press that falls through instead is one this
-// screen has no use for. Taken only from Power -- the front and side buttons already page here, and
-// taking their configured page action as well would turn twice per press.
+// screen has no use for. Taken only from Power -- the front and side buttons page here already, by
+// their configured page action where they have one (pageWith), and taking it as well would turn
+// twice per press.
 //
 // Based on crosspoint-reader PR #3361 (Amin Alaee, @aminalaee), reworked to take the configured
 // action through the shared dispatch instead of reading the Power setting here.
@@ -286,7 +309,8 @@ bool DictionaryDefinitionActivity::takesButtonAction(const CrossPointSettings::B
   return button == MappedInputManager::Button::Power && (action == BA::BTN_PAGE_FORWARD || action == BA::BTN_PAGE_BACK);
 }
 
-void DictionaryDefinitionActivity::onButtonAction(const CrossPointSettings::BUTTON_ACTION action) {
+void DictionaryDefinitionActivity::onButtonAction(const CrossPointSettings::BUTTON_ACTION action,
+                                                  uint8_t /*pagesTurnedAhead*/) {
   using BA = CrossPointSettings::BUTTON_ACTION;
   switch (action) {
     case BA::BTN_PAGE_FORWARD:

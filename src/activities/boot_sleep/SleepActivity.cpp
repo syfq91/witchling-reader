@@ -148,10 +148,17 @@ BitmapToneMapping sleepImageToneMapping() {
   }
 }
 
-// Equalization strength for a sleep image, chosen by how the image will actually
-// reach the panel. The conservative default exists because a four-level target
-// breaks a flattened gradient into dither banding; a target that resolves more
-// has the range to use a stronger curve, and measurably wants one.
+bool sleepCoverIsMonochrome() {
+  switch (SETTINGS.sleepScreenCoverFilter) {
+    case CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::BLACK_AND_WHITE:
+    case CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::INVERTED_BLACK_AND_WHITE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+BitmapLevels sleepBitmapLevels() { return sleepCoverIsMonochrome() ? BitmapLevels::Monochrome : BitmapLevels::Gray4; }
 int sleepEqualizeBlend(const GfxRenderer& renderer) {
   return renderer.getGrayLevels() > 4 ? adaptive_tone::EQ_BLEND_NUM_DEEP : adaptive_tone::EQ_BLEND_NUM;
 }
@@ -164,10 +171,15 @@ int sleepEqualizeBlend(const GfxRenderer& renderer) {
 // what keeps the BW frame intact for them while the next plane is drawn into the write buffer.
 // Once the secondary is released or lent there is no swap, and the plane would overwrite the very
 // frame they re-read, so the base has to finish before anything draws again.
+//
+// Every sleep screen's HALF through displayBuffer() asks for the panel sync first (requestPanelSync()): a sleep
+// screen stays up for hours, so on the X3 it keeps the full sync that every other HALF gave up for the plain `_half`
+// (docs/superpowers/specs/2026-12-02-refresh-policy-design.md, 6.4). The async start above never had it.
 void shipSleepGrayBase(const GfxRenderer& renderer) {
   if (renderer.hasSecondaryBuffer()) {
     renderer.triggerDisplayAsync(HalDisplay::HALF_REFRESH);
   } else {
+    renderer.requestPanelSync();
     renderer.displayBuffer(HalDisplay::HALF_REFRESH);
   }
 }
@@ -194,11 +206,14 @@ bool renderPngSleepScreen(const std::string& filename, GfxRenderer& renderer) {
   config.ditherMode = ImageDitherMode::Bayer;
   config.performanceMode = false;
   config.useExactDimensions = false;
+  // The 1-bit filters: a 1-bit Atkinson dither to black and white, drawn on the B/W plane alone (below).
+  const bool monochrome = sleepCoverIsMonochrome();
+  config.monochromeOutput = monochrome;
 
   // A panel that resolves more than four levels renders this image natively below,
   // in one decode with no plane encoding. The .pxc cache is 2 bits per pixel by
   // construction, so it has nothing to offer that path and is not consulted for it.
-  const bool nativeGray = renderer.getGrayLevels() > 4;
+  const bool nativeGray = !monochrome && renderer.getGrayLevels() > 4;
 
   // Mirror the decoder's own output sizing so the cache can be validated against the
   // geometry a fresh decode would produce (see PngToFramebufferConverter: fit to the
@@ -293,6 +308,14 @@ bool renderPngSleepScreen(const std::string& filename, GfxRenderer& renderer) {
     // The decode just wrote the cache, so the remaining passes replay instead of
     // decoding again.
     useCache = !config.cachePath.empty() && Storage.exists(cachePath.c_str());
+  }
+  if (monochrome) {
+    if (SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::INVERTED_BLACK_AND_WHITE) {
+      renderer.invertScreen();
+    }
+    renderer.requestPanelSync();
+    renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+    return true;
   }
   // Fire the BW scrub without waiting where that is safe (see shipSleepGrayBase): the
   // waveform runs on the controller's own RAM, so the LSB decode below (CPU/SD-only work)
@@ -456,7 +479,7 @@ void SleepActivity::renderCustomSleepScreen() const {
   // An explicitly selected custom sleep image should override random images from /.sleep or /sleep.
   FsFile explicitSleepFile;
   if (Storage.openFileForRead("SLP", "/sleep.bmp", explicitSleepFile)) {
-    Bitmap bitmap(explicitSleepFile, true, sleepImageToneMapping(), sleepEqualizeBlend(renderer));
+    Bitmap bitmap(explicitSleepFile, true, sleepImageToneMapping(), sleepEqualizeBlend(renderer), sleepBitmapLevels());
     if (bitmap.parseHeaders() == BmpReaderError::Ok) {
       LOG_DBG("SLP", "Loading explicit custom sleep image: /sleep.bmp");
       renderBitmapSleepScreen(bitmap);
@@ -484,7 +507,7 @@ void SleepActivity::renderCustomSleepScreen() const {
       FsFile file;
       if (!Storage.openFileForRead("SLP", filename, file)) return false;
       delay(100);
-      Bitmap bitmap(file, true, sleepImageToneMapping(), sleepEqualizeBlend(renderer));
+      Bitmap bitmap(file, true, sleepImageToneMapping(), sleepEqualizeBlend(renderer), sleepBitmapLevels());
       const bool parsed = bitmap.parseHeaders() == BmpReaderError::Ok;
       if (parsed) renderBitmapSleepScreen(bitmap);
       file.close();
@@ -528,6 +551,7 @@ void SleepActivity::renderDefaultSleepScreen() const {
     renderer.invertScreen();
   }
 
+  renderer.requestPanelSync();
   renderer.displayBuffer(HalDisplay::HALF_REFRESH);
 }
 
@@ -590,6 +614,7 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap) const {
   }
 
   if (!hasGreyscale) {
+    renderer.requestPanelSync();
     renderer.displayBuffer(HalDisplay::HALF_REFRESH);
   } else {
     // Absolute planes for the BMP sleep screen follow crosspoint-reader PR
@@ -711,11 +736,12 @@ void SleepActivity::renderCoverSleepScreen() const {
 
   FsFile file;
   if (Storage.openFileForRead("SLP", coverBmpPath, file)) {
-    // EPUB covers are cached as 8-bit greyscale, so dithering happens here rather
-    // than at generation time, and the adaptive filter has real tonal data to work
-    // with. Covers still cached as 2-bit (or TXT/XTC covers) take the native-palette
-    // path inside Bitmap and are unaffected by either flag.
-    Bitmap bitmap(file, /*dithering=*/true, sleepImageToneMapping(), sleepEqualizeBlend(renderer));
+    // EPUB and TXT covers converted from a JPEG or PNG are cached as 8-bit greyscale,
+    // so dithering happens here, with this panel's table, rather than at generation
+    // time, and the adaptive filter has real tonal data to work with. 2-bit covers (XTC
+    // covers, a 2-bit BMP beside a TXT book) take the native-palette path inside Bitmap
+    // and are unaffected by either flag; the 1-bit filters dither their grays to black and white.
+    Bitmap bitmap(file, /*dithering=*/true, sleepImageToneMapping(), sleepEqualizeBlend(renderer), sleepBitmapLevels());
     if (bitmap.parseHeaders() == BmpReaderError::Ok) {
       LOG_DBG("SLP", "Rendering sleep cover: %s", coverBmpPath.c_str());
       renderBitmapSleepScreen(bitmap);

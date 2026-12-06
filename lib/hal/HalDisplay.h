@@ -3,6 +3,7 @@
 #include <BoardConfig.h>  // FREEINK_DRIVER_LGFX_EPD
 #include <EInkDisplay.h>
 #include <GrayLevelPlan.h>
+#include <StandingLend.h>
 
 class HalDisplay {
  public:
@@ -94,8 +95,9 @@ class HalDisplay {
   // Diagnostics: last X4 displayMode byte (0x0C fast / 0x1C OTP-flash / 0xD4 half / 0x34 full).
   uint8_t getLastDisplayModeByte() const;
 
-  // Request extra X3 ghost-clearing on the next display refresh.
-  // No-op on non-X3 panels. Consumed by the next displayBuffer/refreshDisplay call.
+  // The sync request GfxRenderer::requestPanelSync() sends: on the X3 the next displayBuffer() / refreshDisplay()
+  // runs the full sync with `settlePasses` `_normal` passes instead of its plain mode, and consumes the request.
+  // No-op on other panels, and for 0 passes.
   void requestResync(uint8_t settlePasses = 0);
 
   // Dark mode: the panel shows every frame inverted, white on black. The frame buffers keep their
@@ -114,6 +116,9 @@ class HalDisplay {
   // the render lock held and no render pass in flight.
   void powerOffPanelBetweenFrames();
   void deepSleep();
+  // A page turn's refresh is coming: start the panel's power-on now, so it runs while the page is drawn (the sunlight
+  // fading fix powers the panel down after every refresh). Nothing when the rails are up.
+  void beginPanelPowerOn();
 
   // Access to frame buffer
   uint8_t* getFrameBuffer() const;
@@ -151,6 +156,10 @@ class HalDisplay {
   // on screen. False once a lend has come back: the return seeds it from the write buffer. See
   // FreeInkDisplay::secondaryHoldsFrameOnScreen.
   bool secondaryHoldsFrameOnScreen() const;
+  // The frame the panel shows, as the renderer drew it, in either polarity (Dark Mode included), or nullptr when no
+  // buffer holds it. Read-only: the refresh debt weighs the next FAST against it (RefreshPolicy.h). See
+  // FreeInkDisplay::displayedFrame.
+  const uint8_t* displayedFrame() const;
 
   // Borrow/return variant of release/realloc: the display drops to the same
   // single-buffer mode, but the block stays owned by the display and is lent to
@@ -176,6 +185,22 @@ class HalDisplay {
   // a0e2025). Not the PSRAM arena boards, whose lend never waits (lendsPsramArena). How the reader's Indexing popups
   // use either: IndexingPopupGate.h.
   bool lendsDuringRefresh() const;
+
+  // A standing lend (StandingLend.h): the framebuffer lend above, held until something needs the block, by a holder
+  // that keeps its own heap in it (the C3's Bluetooth LE radio while reading). The holder's callback, `reclaim`, gives
+  // it back when asked. borrowSecondaryBuffer() does not ask: it gets nullptr while the lend stands, as with any lend,
+  // so what can do without the block (the look-ahead page, a render's scratch) leaves the holder alone. What cannot
+  // asks first with reclaimSecondaryBuffer(): releaseSecondaryBuffer() and reallocSecondaryBuffer() do it themselves,
+  // and the reader does before a build. returnSecondaryBuffer() never ends a standing lend: the block is the holder's
+  // heap until its callback says otherwise. nullptr where the display keeps its secondary
+  // (HalCapabilities::keepsSecondaryBuffer()): those boards have PSRAM for such a heap, and their lend is the arena.
+  // What the holder does around the lend for the frame's sake is a borrower's: sync the write buffer first.
+  uint8_t* lendSecondaryBufferStanding(size_t* size, StandingLend::Reclaim reclaim);
+  // The holder's own return, from its callback or when it stops on its own. False when no standing lend was out.
+  bool endStandingLend();
+  bool standingLendHeld() const;
+  // Asks a standing lend's holder for the block. True when none stands afterwards; false when the holder kept it.
+  bool reclaimSecondaryBuffer();
 
   // Allow fast differential refresh to continue (X4) after the secondary buffer
   // is released, diffing against the controller's retained RED-RAM baseline
@@ -321,17 +346,24 @@ class HalDisplay {
   // An async refresh keeps the live frame buffer in use, and the refresh pending, until it
   // completes -- for the whole waveform (the X3).
   bool asyncRefreshHoldsFrameBuffer() const;
-  // Repeated FAST refreshes leave residue only a HALF clears (the X3's UC8253 / UC8279d).
-  bool ghostsUnderFastRefresh() const;
   // The card is on the panel's SPI bus, and a pending refresh needs that bus only to start and to finish: between the
   // two the controller runs the waveform from its own RAM, with its chip select released. Card work can then use the
   // waveform, if whoever waits for it does so without the bus lock (waitRefreshOffBus). The X4, on any of its three
   // controllers. Not where the card has a bus of its own (nothing to hand over: HalCapabilities::decodesThroughRefresh
-  // covers those), not the T5S3 (a host task clocks the waveform out; card traffic beside it has not been tried), and
-  // not the X3 (asyncRefreshHoldsFrameBuffer: the finish can read the frame back into the controller, the UC8279d's
-  // after every refresh and the UC8253's after a full sync, with its conditioning passes; its Indexing popup is built
-  // through already, borrowSecondaryBufferDuringRefresh, the page refresh has not been tried).
+  // covers those), not the T5S3 (its panel task clocks the waveform out, with no BUSY pin for waitRefreshOffBus to
+  // poll), and not the X3 (asyncRefreshHoldsFrameBuffer: the finish can read the frame back into the controller, the
+  // UC8279d's after every refresh and the UC8253's after a full sync, with its conditioning passes; its Indexing popup
+  // is built through already, borrowSecondaryBufferDuringRefresh, the page refresh has not been tried).
   bool refreshLeavesBusToCard() const;
+  // Whether the card can be read while a refresh started with triggerDisplay() runs, by a caller that touches no
+  // display method (nor the frame buffers) until it lets the refresh finish: any display call finishes it first, under
+  // the bus lock. Looser than refreshLeavesBusToCard(), which also lends the secondary out meanwhile. True where the
+  // refresh is started without waiting for it (supportsAsyncRefresh(): not under Dark Mode's inversion): the card has
+  // a bus of its own, or shares the panel's with a controller that leaves it alone during the waveform. Measured
+  // 2026-12-01, every byte as read again afterwards: the X3, 1.06 MB through the wake's full sync, the waveform
+  // (936 ms) and its finish (1,213 ms) unchanged to the millisecond; the T5S3, whose panel task clocks the waveform out
+  // beside the reads, 1.23 MB in 1.5 s of a HALF that took 2,459-2,483 ms against 2,413 ms without.
+  bool cardReadableDuringRefresh() const;
   // Sleeps until the pending refresh's waveform has ended, WITHOUT the bus lock every other display entry point takes,
   // so that the card can be read meanwhile. Only where refreshLeavesBusToCard(). The finish is still owed:
   // completeDisplay() next, which takes the lock and finds the waveform over. Returns at once with nothing pending.
@@ -346,7 +378,10 @@ class HalDisplay {
  private:
   EInkDisplay einkDisplay;
   uint8_t pendingX3SettlePasses = 0;
-  // The UC8253's settle for the refresh displayBuffer() / refreshDisplay() is about to start (requestResync).
+  // The refresh count when begin() ran: a refresh that finds it unchanged is the first since begin().
+  uint32_t panelSeqAtBegin = 0;
+  // Arms the X3's full sync for the refresh displayBuffer() / refreshDisplay() is about to start, when it is owed
+  // (HalfSettlePlan::halfSettlePasses).
   void armSettleFor(RefreshMode mode);
   RefreshMode lastRefreshMode = RefreshMode::FAST_REFRESH;
 

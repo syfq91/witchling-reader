@@ -9,6 +9,8 @@
 
 #include <Xtc.h>
 
+#include "DeferredProgressSave.h"
+#include "OpenBookkeeping.h"
 #include "ReaderUtils.h"
 #include "activities/Activity.h"
 
@@ -18,9 +20,13 @@ class XtcReaderActivity final : public Activity {
   uint32_t currentPage = 0;
   int pagesUntilFullRefresh = 0;
   ReaderUtils::InputDrainGuard inputDrainGuard;
+  // render() posts the page it showed; loop() writes it, and onExit() writes one still owed.
+  DeferredProgressSave<uint32_t> progressSave;
+  // state.json's last book and the recent books, owed from onEnter() until render() has shown a page.
+  OpenBookkeeping openBookkeeping;
 
   void renderPage();
-  void saveProgress() const;
+  void saveProgress(uint32_t page) const;
   void loadProgress();
   // Open the chapter list. False when the book has none, so the caller can let the input that
   // asked for it go on to mean something else. Shared by Confirm and the touch menu gesture --
@@ -35,7 +41,7 @@ class XtcReaderActivity final : public Activity {
   void loop() override;
   void render(RenderLock&&) override;
   bool isReaderActivity() const override { return true; }
-  void onButtonAction(CrossPointSettings::BUTTON_ACTION action) override;
+  void onButtonAction(CrossPointSettings::BUTTON_ACTION action, uint8_t pagesTurnedAhead) override;
   bool handleForcedRefresh(HalDisplay::RefreshMode mode) override;
 
   // Renders the last saved page to the frame buffer without flushing to display.

@@ -193,12 +193,57 @@ TEST_F(PngDecoderIhdr, RejectsOtherCorruptHeaderFields) {
   EXPECT_FALSE(decode(buildPng(5, 3, 8, 1))) << "colour type 1";
   EXPECT_FALSE(decode(buildPng(5, 3, 8, 7))) << "colour type 7";
 
-  // Compression, filter and interlace bytes: IHDR data offsets 10, 11, 12.
+  // Compression and filter methods other than 0 and interlace methods past 1 (Adam7): IHDR data offsets 10, 11, 12.
   for (const size_t field : {10u, 11u, 12u}) {
     auto png = buildPng(5, 3, 8, 0);
-    png[8 + 8 + field] = 1;  // signature, chunk length + type, then IHDR data
+    png[8 + 8 + field] = field == 12 ? 2 : 1;  // signature, chunk length + type, then IHDR data
     EXPECT_FALSE(decode(png)) << "IHDR byte " << field;
   }
+}
+
+// A chunk before the first IDAT whose length runs past the end of the file (decoder review,
+// 2026-11-30). SdFat fails the skip and leaves the position where it was, as the host FsFile now
+// does, and the walk read the chunk's own data as chunk headers: a valid IDAT standing there was
+// taken for the picture's. A length near 4 GB did the same in any file: chunkLen + 4 wrapped to a
+// short seek. The chunk's header is followed by the `read` bytes the decoder takes from it, then
+// by the IDAT the old walk landed on, so only the length decides whether this file is sound.
+class PngDecoderChunkWalk : public PngDecoderIhdr {
+ protected:
+  static std::vector<uint8_t> withChunk(const char* type, const uint32_t chunkLen, const std::vector<uint8_t>& read) {
+    std::vector<uint8_t> png = {137, 80, 78, 71, 13, 10, 26, 10};
+    std::vector<uint8_t> ihdr;
+    appendBE32(ihdr, 8);
+    appendBE32(ihdr, 2);
+    ihdr.insert(ihdr.end(), {8, 0, 0, 0, 0});  // 8-bit grayscale
+    appendChunk(png, "IHDR", ihdr);
+    appendBE32(png, chunkLen);
+    png.insert(png.end(), type, type + 4);
+    png.insert(png.end(), read.begin(), read.end());
+    std::vector<uint8_t> raw;
+    for (int y = 0; y < 2; ++y) {
+      raw.push_back(0);  // filter None
+      for (int x = 0; x < 8; ++x) raw.push_back(static_cast<uint8_t>(16 * x + y));
+    }
+    appendChunk(png, "IDAT", zlibStored(raw));
+    appendChunk(png, "IEND", {});
+    return png;
+  }
+};
+
+TEST_F(PngDecoderChunkWalk, AChunkRunningPastTheEndOfTheFileIsRefused) {
+  for (const uint32_t length : {0x00100000u, 0xFFFFFFFCu}) {
+    EXPECT_FALSE(decode(withChunk("tEXt", length, {}))) << "tEXt of " << length << " bytes";
+  }
+  // A grayscale tRNS: the decoder reads the 2-byte key, then skipped the rest and the CRC apart.
+  EXPECT_FALSE(decode(withChunk("tRNS", 0x00100000u, {0x12, 0x34, 0, 0, 0, 0}))) << "tRNS";
+}
+
+TEST_F(PngDecoderChunkWalk, TheSameFileWithItsLengthsRightDecodes) {
+  bool allRows = false;
+  EXPECT_TRUE(decode(withChunk("tEXt", 0, {0, 0, 0, 0}), &allRows));  // empty tEXt + its CRC
+  EXPECT_TRUE(allRows);
+  EXPECT_TRUE(decode(withChunk("tRNS", 2, {0x12, 0x34, 0, 0, 0, 0}), &allRows));  // key + CRC
+  EXPECT_TRUE(allRows);
 }
 
 }  // namespace

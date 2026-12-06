@@ -25,6 +25,8 @@ the commands do, how to use them, and how to add one.
   - [Logging: `LOG`](#logging-log)
   - [Power: `SLEEP` and `REBOOT`](#power-sleep-and-reboot)
   - [Motion sensor: `IMU`](#motion-sensor-imu)
+  - [Bluetooth LE radio: `BLE`](#bluetooth-le-radio-ble)
+  - [A standing lend: `LEND`](#a-standing-lend-lend)
   - [Heap ballast: `HEAP`](#heap-ballast-heap)
   - [TrueType fonts: `TTF`](#truetype-fonts-ttf)
   - [Files on the card: `FS`](#files-on-the-card-fs)
@@ -257,13 +259,15 @@ Reply: one line, `STATE:` followed by `key=value` pairs.
 | `spec`, `span`, `match` | the dictionary's word screen | what the search found for the word under the cursor: `unknown`, `found` or `missing`; how many words the found headword covers (more than 1 only on CJK text); the headword (the longest, on CJK text) |
 | `popup`, `popup_ms` | when a popup is up | its text, and how long ago it was drawn |
 | `book`, `spine`, `page` | EPUB reader | the file, spine item `n/count`, page within that spine item `n/count`; both count from 1 |
+| `book`, `page` | TXT and Markdown readers | the file, the page `n/count` from 1; the count ends in `~` while it is an estimate (the index is still building, or stopped short of the book) |
 | `font`, `font_pt` | EPUB reader | the font family and point size the book is set in |
 | `chapter`, `chapter_page`, `percent` | EPUB reader | what the status bar shows: the TOC chapter title, the page within the whole chapter, which can span several spine items (`~` when the total is still an estimate), the book percentage |
 | `flow`, `progression`, `input_progression` | EPUB reader, with a section open | how the section on screen runs and which way its pages turn: `horizontal` or `vertical-rl`; `ltr` or `rtl`; `input_progression` is the direction the buttons, taps and bar use, which equals `progression` once the section's first build pass or page has been drawn (while a cold section's "Indexing" popup is up, about 1 s, it still holds the previous section's direction, or `ltr` in a book just opened) |
-| `bars`, `focus`, `tab`, `panel`, `row`, `starred` | EPUB reader, while the reader bars are open | `bars=live`; what has the key focus (`none`, `exit`, `star`, `tabs`, `prev`, `goto`, `next`, `layout`, `title`, `pull`, `push`, `list`); the tab it is on (`navigation`, `progress`, `layout`, `orientation`, `more`); the panel open above the tabs (`none`, `progress`, `layout`, `navigation`, `orientation`); with `focus=list`, the list row (0-based); `1` when the page on screen has a bookmark (`ReaderBarsController::appendDebugState`) |
+| `bars`, `focus`, `tab`, `panel`, `row`, `starred` | EPUB reader, while the reader bars are open | `bars=live`; what has the key focus (`none`, `exit`, `star`, `tabs`, `prev`, `goto`, `next`, `layout`, `title`, `pull`, `push`, `list`, `light`); the tab it is on (`navigation`, `progress`, `layout`, `orientation`, `more`); the panel open above the tabs (`none`, `progress`, `layout`, `navigation`, `orientation`); with `focus=list`, the list row (0-based); `1` when the page on screen has a bookmark (`ReaderBarsController::appendDebugState`) |
 | `target`, `own`, `size`, `lines`, `margin`, `darkness`, `paragraphs`, `align`, `hyphens`, `bookstyle` | the reader bars' Layout panel | the control with the focus (an index), **This book only** (`1`/`0`), then the values the sheet shows in the settings' numbering: font size in points, the line-spacing step, the left and right margin in pixels, the text-darkness index, extra paragraph spacing, the paragraph-alignment index, hyphenation and Book style (each `1`/`0`) |
 | `btn_dropped` | when not 0 | held presses (`BTN:<key>:<ms>`) that failed: the press or its release was not taken in |
-| `heap`, `maxblock` | always | free heap and the largest free block, in bytes |
+| `heap`, `maxblock` | always | free heap and the largest free block, in bytes. `heap` counts internal RAM only (`ESP.getFreeHeap()`); on a PSRAM board `maxblock` is a PSRAM block |
+| `imaxblock` | PSRAM boards | the largest free block of internal RAM, the pool a Wi-Fi session narrows (`wifi_session::end()`) |
 
 Everything but `activity`, `stack`, `book`, `spine`, `page` and the reader bars' `bars`, `focus`, `tab`, `panel`,
 `row` and `starred` needs the full API. A popup counts as
@@ -294,7 +298,7 @@ SCREENSHOT_END
 
 or `SCREENSHOT_ERROR:busy` (the display stayed busy for 5 s, or, at once, an earlier `SCREENSHOT` is
 still pending: one at a time, so each gets its reply), `SCREENSHOT_ERROR:framebuffer released` (the
-Wi-Fi file server has the memory), `SCREENSHOT_ERROR:transfer stalled` (the host stopped reading).
+Wi-Fi file server has the memory, on the X3 and X4), `SCREENSHOT_ERROR:transfer stalled` (the host stopped reading).
 A screenshot to the card (POWER+DOWN, the reader menu) asked for while a `SCREENSHOT` is pending is
 skipped, with a `[SCR]` log line.
 
@@ -438,7 +442,7 @@ press that changes nothing on screen counts as done 1 s after it was taken in.
 | `transition` | a screen change is queued |
 | `input` | a press (or touch) has not been taken in yet, or is waiting out the double-press window |
 | `render` | a frame is queued, being drawn, or still being refreshed onto the panel; or the screen is about to change by itself (the reader's page not on the panel yet, a page turn on its way, the page's anti-aliasing still to come); or the frame of the last command's effect is still to come |
-| `background` | the screen has work of its own to finish: the reader's chapter builds (the current one and the look-ahead), the pre-render of the next page, image decodes, a step of the TrueType glyph store an idle tick would run (room to make: a reclaim or an index rebuild; or its use counts to take); Home's cover loading |
+| `background` | the screen has work of its own to finish: the reader's chapter builds (the current one and the look-ahead), the TXT and Markdown readers' page index build, the pre-render of the next page, image decodes, a step of the TrueType glyph store an idle tick would run (room to make: a reclaim or an index rebuild; or its use counts to take); Home's cover loading |
 | `settling` | nothing was busy, but not yet for 250 ms when the timeout came |
 
 With `:SCREEN` it waits only until the screen has settled (everything above but `background`).
@@ -722,6 +726,76 @@ One sample from the IMU (X3, Picco), in the frame tilt page turns read: the boar
 correction applied, gyro X the portrait left/right tilt axis and Y the landscape one. A sleeping
 IMU is woken for the read and put back to sleep, which holds the loop about 300 ms. Held still,
 the acceleration is gravity: read it in each pose to measure how a board's IMU is mounted.
+
+### Bluetooth LE radio: `BLE`
+
+```
+CMD:BLE
+CMD:BLE:ON
+CMD:BLE:OFF
+CMD:BLE:YIELD
+CMD:BLE:KEYS
+```
+
+Only in builds that link a Bluetooth LE host (`HalCapabilities::hasBleRadio()`: the S3 dev envs, `[ble_s3]` in
+`platformio.ini`, and the X3/X4 dev env `default`, `[ble_c3]`); elsewhere the command does not exist. `ON` asks the
+radio's owner (`src/BleRadio.h`) to start it and keep it up whatever the Bluetooth Remote setting says; `OFF` stops it, and a radio the setting wants (on, with a
+remote saved) starts again on the next pass. `YIELD` steps it aside as the reader's KOReader sync does when the heap has
+no room for both (`BleRadio::yieldForWifi`): it stays off until a Wi-Fi session has come and gone, or for 20 s if none
+comes (`result=Yielded`, or `StillStopping` while an earlier stop runs). All of them report its state the way a bare
+`CMD:BLE` does:
+
+`BLE:result=<start result> on=0|1 stopping=0|1 linked=0|1 connecting=0|1 bonds=<n> starts=<n> refusals=<n>
+last_start=<result> last_stop=<reason> begin_ms=<ms> end_ms=<ms> before=<free>/<largest> after=<free>/<largest>
+internal=<free>/<largest> cpu=<MHz> hold=0|1 rej_radio=<n> setting=0|1 swap=0|1 saved=<n> idle=0|1 wifi_paused=0|1
+pooled=0|1 pool=<used>/<peak> spills=<n> reclaims=<n>`
+
+`result` is empty unless `ON` asked for a start: `Started`, `AlreadyOn`, `HeapLow`, `HeapInPieces`, `RolledBack`,
+`StorageBusy`, `BeginFailed`, `Stopping`, and on the X3/X4 `BufferBusy` (the secondary framebuffer, the radio's pool, is
+lent elsewhere) and `PoolFailed` (`src/BleRadioPolicy.h` has the rules); `last_start` is `None` until the
+first `ON` after a boot, `last_stop` names why the radio last went down (`Requested`, `IdleNoLink`, `Sleep`,
+`ExclusiveStorage`, `RolledBack`, `Unwanted`, `WifiOn`, `Reclaimed`: something needed the X3/X4's pool block back).
+`setting` and `swap` are the Bluetooth Remote and Swap Remote Keys settings, `saved` the remotes bonded on the device, `idle` a stop for idleness not yet woken, `wifi_paused` a
+wanted radio held off for Wi-Fi: a Wi-Fi screen is open, or the radio stepped aside for a background session. `before`/`after` are internal RAM
+around the last `begin()`, `internal` now. `hold` says whether the power manager holds the clock for the radio
+(`HalPowerManager::setRadioActive`); with it set `cpu` stays at full speed and `rej_radio` counts the light-sleep
+slices the radio declined. On the X3/X4 (`pooled=1`) the controller's and NimBLE's memory is a pool in the secondary
+framebuffer (`lib/hal/HalBlePool.h`): `pool` is what is allocated in it now and at most since the radio last started,
+`spills` the allocations it could not take (they went to the heap), `reclaims` how often since boot something asked for
+the block back (a chapter build, a book opened again, sleep, the Wi-Fi trim) and stopped the radio.
+
+`KEYS` lists the keys taught to the linked remote on the Remote Keys screen (`src/BleRemoteKeyTable.h`), each as its
+raw code (`freeink::RawButtonEvent::code()`: report id, byte, value) and the key the SDK read from it, `000000/00` for a
+slot nothing was taught to; all of them with no remote linked:
+
+`BLE_KEYS:linked=0|1 fwd=<code>/<key> back=<code>/<key> fwd_hold=<code>/<key> back_hold=<code>/<key>
+confirm=<code>/<key> back_button=<code>/<key>`
+
+### A standing lend: `LEND`
+
+```
+CMD:LEND
+CMD:LEND:STANDING
+CMD:LEND:END
+CMD:LEND:RETURN
+CMD:LEND:RECLAIM
+```
+
+The API holds a standing lend of the secondary framebuffer (`HalDisplay::lendSecondaryBufferStanding`, see
+[secondary-buffer-management.md](secondary-buffer-management.md)), as the C3's Bluetooth LE radio will. `STANDING` takes
+it under the render lock, after syncing the write buffer, and fills the block with a pattern. Whatever needs the block
+then asks for it back (a section build, a release, the Wi-Fi trim, ...); the API's callback checks the pattern and ends
+the lend. `END` gives it back as the holder would on its own. `RETURN` calls `returnSecondaryBuffer()` as any borrower
+would, which must leave a standing lend alone (`LEND_RETURN:0`). `RECLAIM` asks the holder through
+`reclaimSecondaryBuffer()` (`LEND_RECLAIM:1` when no lend stands afterwards). Each of them, and a bare `LEND`, then
+reports:
+
+`LEND:held=0|1 size=<bytes> reclaims=<n> corrupt=<n> secondary=0|1`
+
+`reclaims` counts the callbacks since boot. `corrupt` counts the bytes found changed when a block came back, which is
+something that drew or allocated in a block it had not been lent; it should stay 0. `secondary` is
+`hasSecondaryBuffer()`. Errors: `LEND_ERROR:held already`, `LEND_ERROR:none held`, `LEND_ERROR:refused` (a lend is out
+already, or the board keeps its secondary: the S3 boards). Development builds only.
 
 ### Heap ballast: `HEAP`
 

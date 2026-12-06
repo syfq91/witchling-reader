@@ -45,11 +45,8 @@ void XtcReaderActivity::onEnter() {
   // Load saved progress
   loadProgress();
 
-  // Save current XTC as last opened book and add to recent books
-  APP_STATE.openEpubPath = xtc->getPath();
-  APP_STATE.saveToFile();
-  RECENT_BOOKS.addBook(xtc->getPath(), xtc->getTitle(), xtc->getAuthor(), "",
-                       ReaderActivity::coverThumbPlaceholder(xtc->getPath()));
+  // The last-book state and the recent books: written once the first page is up (OpenBookkeeping).
+  openBookkeeping.owe(xtc->getPath(), xtc->getTitle(), xtc->getAuthor(), "");
 
   // Trigger first update
   requestUpdate();
@@ -57,6 +54,12 @@ void XtcReaderActivity::onEnter() {
 
 void XtcReaderActivity::onExit() {
   Activity::onExit();
+
+  // The page last shown, if loop() has not written it yet. First: the save reports to the stats session and the
+  // plugins, both closed below, and reads the book, released below.
+  progressSave.flush([this](const uint32_t page) {
+    if (xtc) saveProgress(page);
+  });
 
   // Same rule as EpubReaderActivity::onExit(). A 2-bit XTC page goes out through the grayscale
   // plane pass (renderPage, bitDepth == 2), which leaves grey on the glass that the controller's
@@ -88,6 +91,13 @@ bool XtcReaderActivity::openChapterSelection() {
 }
 
 void XtcReaderActivity::loop() {
+  // Ahead of input: a turn handled below moves currentPage, and the post is for the page render() showed.
+  progressSave.service([this](const uint32_t page) {
+    if (xtc) saveProgress(page);
+  });
+  // Outside the lock, as the save above is not: the render task never waits for these writes.
+  openBookkeeping.writeOnceShown();
+
   if (inputDrainGuard.shouldDrain(mappedInput)) {
     buttonEvents.drain();
     return;
@@ -128,7 +138,7 @@ void XtcReaderActivity::loop() {
           (ev.button == MappedInputManager::Button::PageForward && SETTINGS.btnLongPageForward == BA::BTN_DEFAULT) ||
           (ev.button == MappedInputManager::Button::Right && SETTINGS.btnLongRight == BA::BTN_DEFAULT);
       if (prevChapter || nextChapter) {
-        onButtonAction(nextChapter ? BA::BTN_NEXT_SECTION : BA::BTN_PREV_SECTION);
+        onButtonAction(nextChapter ? BA::BTN_NEXT_SECTION : BA::BTN_PREV_SECTION, 0);
         return;
       }
     }
@@ -167,7 +177,8 @@ void XtcReaderActivity::loop() {
   // At end of the book, forward button opens the finished-book flow and back button returns to last page
   if (currentPage >= xtc->getPageCount()) {
     if (nextTriggered) {
-      saveProgress();
+      progressSave.discard();
+      saveProgress(currentPage);
       BookFinished::launchFinishedBookFlow(*this, renderer, mappedInput, xtc->getPath(), std::string(), std::string(),
                                            xtc->getAuthor(), xtc->getTitle());
     } else {
@@ -204,7 +215,9 @@ void XtcReaderActivity::render(RenderLock&&) {
   }
 
   renderPage();
-  saveProgress();
+  // Written by loop(), off this pass and its lock (DeferredProgressSave).
+  progressSave.post(currentPage);
+  openBookkeeping.notePageShown();
 }
 
 void XtcReaderActivity::renderPage() {
@@ -320,16 +333,16 @@ void XtcReaderActivity::renderPage() {
   LOG_DBG("XTR", "Rendered page %lu/%lu (%u-bit)", currentPage + 1, xtc->getPageCount(), bitDepth);
 }
 
-void XtcReaderActivity::saveProgress() const {
+void XtcReaderActivity::saveProgress(uint32_t page) const {
   FsFile f;
   if (Storage.openFileForWrite("XTR", xtc->getCachePath() + "/progress.bin", f)) {
     const uint8_t percent =
-        ReaderUtils::pageProgressPercentByte(static_cast<int>(currentPage), static_cast<int>(xtc->getPageCount()));
+        ReaderUtils::pageProgressPercentByte(static_cast<int>(page), static_cast<int>(xtc->getPageCount()));
     uint8_t data[5];
-    data[0] = currentPage & 0xFF;
-    data[1] = (currentPage >> 8) & 0xFF;
-    data[2] = (currentPage >> 16) & 0xFF;
-    data[3] = (currentPage >> 24) & 0xFF;
+    data[0] = page & 0xFF;
+    data[1] = (page >> 8) & 0xFF;
+    data[2] = (page >> 16) & 0xFF;
+    data[3] = (page >> 24) & 0xFF;
     data[4] = percent;
     f.write(data, 5);
     f.close();
@@ -410,7 +423,7 @@ bool XtcReaderActivity::drawCurrentPageToBuffer(const std::string& filePath, Gfx
   return true;
 }
 
-void XtcReaderActivity::onButtonAction(const CrossPointSettings::BUTTON_ACTION action) {
+void XtcReaderActivity::onButtonAction(const CrossPointSettings::BUTTON_ACTION action, const uint8_t pagesTurnedAhead) {
   using BA = CrossPointSettings::BUTTON_ACTION;
   if (!xtc) return;
   const uint32_t pageCount = xtc->getPageCount();
@@ -428,12 +441,14 @@ void XtcReaderActivity::onButtonAction(const CrossPointSettings::BUTTON_ACTION a
       }
       break;
     case BA::BTN_PAGE_FORWARD_10: {
-      currentPage = (currentPage + 10 < pageCount) ? currentPage + 10 : pageCount - 1;
+      const uint32_t jump = 10 - pagesTurnedAhead;
+      currentPage = (currentPage + jump < pageCount) ? currentPage + jump : pageCount - 1;
       requestUpdate();
       break;
     }
     case BA::BTN_PAGE_BACK_10: {
-      currentPage = (currentPage >= 10) ? currentPage - 10 : 0;
+      const uint32_t jump = 10 - pagesTurnedAhead;
+      currentPage = (currentPage >= jump) ? currentPage - jump : 0;
       requestUpdate();
       break;
     }

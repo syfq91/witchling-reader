@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "HalSpiBus.h"
+#include "HalfSettlePlan.h"
 
 namespace {
 const char* displayControllerName(BoardConfig::DisplayController controller) {
@@ -70,6 +71,19 @@ static_assert(BoardConfig::XTEINK_X3.display.sclk == BoardConfig::XTEINK_X4.disp
               "X3 and X4 ship in one binary but disagree on display pins; HalDisplay's constructor "
               "runs before selectDevice() and would latch the wrong ones");
 #endif
+
+// Every path that reaches the panel logs one line with a shared sequence number.
+// Only displayBuffer() used to log, so a second refresh arriving through
+// refreshDisplay / triggerDisplay / displayWindow was invisible -- and an
+// invisible extra refresh is exactly what "the menu update appeared twice" and a
+// doubled displayBuffer time look like from the outside. Cheap: one counter and a
+// DBG line per refresh, not per pixel.
+//
+// Counted outside the log line, so a build that logs nothing still counts: framesShipped() tells a screen whether the
+// panel still shows a frame it knows (the reader, the first open's Indexing popup), and armSettleFor() whether a
+// refresh is the first since begin().
+static std::atomic<uint32_t> panelSeq{0};
+static unsigned long nextPanelSeq() { return ++panelSeq; }
 
 HalDisplay::HalDisplay()
     : einkDisplay(BoardConfig::ACTIVE.display.sclk, BoardConfig::ACTIVE.display.mosi, BoardConfig::ACTIVE.display.cs,
@@ -151,6 +165,8 @@ void HalDisplay::begin(bool seamless) {
   LOG_DBG("DISP", "Controller after init=%s variant=0x%02X", displayControllerName(profile.displayController),
           profile.displayControllerVariant);
 
+  panelSeqAtBegin = panelSeq.load(std::memory_order_relaxed);
+
   // Request resync after specific wakeup events to ensure clean display state.
   // Skip when seamless=true so the current panel content is preserved (Quick Resume).
   if (!seamless) {
@@ -199,14 +215,19 @@ EInkDisplay::RefreshMode convertRefreshMode(HalDisplay::RefreshMode mode) {
 }
 
 void HalDisplay::armSettleFor(const RefreshMode mode) {
-  const bool half = HalCapabilities::panelNeedsHalfRefreshSettle() && mode == RefreshMode::HALF_REFRESH;
-  if (half || pendingX3SettlePasses > 0) {
+  if (!HalCapabilities::panelNeedsHalfRefreshSettle()) return;
+  // A HALF is the plain `_half`. The full sync runs only when a caller asked for it (requestResync) or for a HALF that
+  // is the first refresh since begin(), where the driver syncs anyway and the pass is kept (HalfSettlePlan).
+  const bool firstSinceBegin = panelSeq.load(std::memory_order_relaxed) == panelSeqAtBegin;
+  const uint8_t passes =
+      HalfSettlePlan::halfSettlePasses(mode == RefreshMode::HALF_REFRESH, firstSinceBegin, pendingX3SettlePasses);
+  if (passes > 0) {
     // The request is for the refresh about to start. A refresh still pending, shipped async (an Indexing popup), is
     // finished first: its finish clears the request (Uc8253X3Driver::displayFinish), and the X3's HALF went out without
     // its full sync and settle passes (TXT first open after the popup: X3_DRF_half 462 ms against X3_DRF_full 938 ms
     // and two settle passes, 2026-11-17).
     einkDisplay.finishDisplayAsync();
-    einkDisplay.requestResync(half ? (pendingX3SettlePasses > 1 ? pendingX3SettlePasses : 1) : pendingX3SettlePasses);
+    einkDisplay.requestResync(passes);
   }
   pendingX3SettlePasses = 0;
 }
@@ -221,8 +242,8 @@ void HalDisplay::setInverted(const bool inverted) {
   if (einkDisplay.isInverted() == inverted) return;  // every render pass asks; no bus lock for a no-op
   HalSpiBus::Lock spiLock;                           // a pending refresh is drained first
   einkDisplay.setInverted(inverted);
-  // The SDK turns the next FAST into a HALF, below this layer, so displayBuffer() cannot see it to
-  // add the UC8253's settle the way it does for every HALF it is asked for (see there).
+  // The SDK turns the next FAST into a HALF, below this layer, and the X3's first frame in the new polarity keeps the
+  // full sync: displayBuffer() cannot see the promotion, so the request is made here.
   if (HalCapabilities::panelNeedsHalfRefreshSettle()) einkDisplay.requestResync(1);
   LOG_INF("DISP", "Output %s", inverted ? "inverted (dark mode)" : "normal");
 }
@@ -230,18 +251,6 @@ void HalDisplay::setInverted(const bool inverted) {
 bool HalDisplay::isInverted() const { return einkDisplay.isInverted(); }
 
 bool HalDisplay::invertsGrayFrame() const { return einkDisplay.invertsGrayFrame(); }
-
-// Every path that reaches the panel logs one line with a shared sequence number.
-// Only displayBuffer() used to log, so a second refresh arriving through
-// refreshDisplay / triggerDisplay / displayWindow was invisible -- and an
-// invisible extra refresh is exactly what "the menu update appeared twice" and a
-// doubled displayBuffer time look like from the outside. Cheap: one counter and a
-// DBG line per refresh, not per pixel.
-//
-// Counted outside the log line, so a build that logs nothing still counts: framesShipped() tells a screen whether the
-// panel still shows a frame it knows (the reader, the first open's Indexing popup).
-static std::atomic<uint32_t> panelSeq{0};
-static unsigned long nextPanelSeq() { return ++panelSeq; }
 
 uint32_t HalDisplay::framesShipped() const { return panelSeq.load(std::memory_order_relaxed); }
 
@@ -315,12 +324,21 @@ void HalDisplay::refreshDisplay(HalDisplay::RefreshMode mode, bool turnOffScreen
 
 void HalDisplay::powerOffPanelBetweenFrames() {
   HalSpiBus::Lock spiLock;
+  if (HalCapabilities::panelIdlesThroughControllerSleep()) {
+    einkDisplay.controllerIdle();  // waits for a refresh in flight; skips a pending gray base
+    return;
+  }
   einkDisplay.powerOffBetweenFrames();
 }
 
 void HalDisplay::deepSleep() {
   HalSpiBus::Lock spiLock;
   einkDisplay.deepSleep();
+}
+
+void HalDisplay::beginPanelPowerOn() {
+  HalSpiBus::Lock spiLock;
+  einkDisplay.beginPowerOn();
 }
 
 uint8_t* HalDisplay::getFrameBuffer() const { return einkDisplay.getFrameBuffer(); }
@@ -348,8 +366,15 @@ static const char* redSyncedLabel(const bool hasRed, const bool synced) {
   return hasRed ? (synced ? "1" : "0") : "n/a";
 }
 
+namespace {
+// The holder of a standing lend, if one is out (lendSecondaryBufferStanding).
+StandingLend standingLend;
+}  // namespace
+
 bool HalDisplay::releaseSecondaryBuffer() {
   if (HalCapabilities::keepsSecondaryBuffer()) return false;
+  // A release wants the block in the heap. Asked before the bus lock: the holder's stop may wait on more than the bus.
+  if (!reclaimSecondaryBuffer()) return false;
   HalSpiBus::Lock spiLock;  // see the note above borrowSecondaryBuffer()
   // Double-release guard. releaseSecondaryBuffer() returning false means the
   // secondary buffer was already gone — i.e. a caller released it without
@@ -392,6 +417,8 @@ bool HalDisplay::releaseSecondaryBuffer() {
 }
 
 bool HalDisplay::reallocSecondaryBuffer() {
+  // The caller wants the display double-buffered again; a block lent standing is where that buffer is.
+  if (!reclaimSecondaryBuffer()) return false;
   HalSpiBus::Lock spiLock;  // see the note above borrowSecondaryBuffer()
   const bool ok = einkDisplay.reallocSecondaryBuffer();
   LOG_INF("FBUF", "reallocSecondary -> %d (hasSecondary=%d redSynced=%s contig=%lu)", ok ? 1 : 0,
@@ -425,6 +452,8 @@ bool HalDisplay::lendsPsramArena() const { return HalCapabilities::keepsSecondar
 bool HalDisplay::hasSecondaryBuffer() const { return einkDisplay.hasSecondaryBuffer() && !psramArenaLent; }
 bool HalDisplay::keepsPreviousFrame() const { return einkDisplay.hasSecondaryBuffer(); }
 bool HalDisplay::secondaryHoldsFrameOnScreen() const { return einkDisplay.secondaryHoldsFrameOnScreen(); }
+
+const uint8_t* HalDisplay::displayedFrame() const { return einkDisplay.displayedFrame(); }
 
 // The four buffer-ownership transitions below all take the SPI bus lock, for two reasons that
 // both trace back to them running on the LOOP task (reader background builds) while the render
@@ -481,9 +510,52 @@ bool HalDisplay::returnSecondaryBuffer() {
     return true;
   }
   HalSpiBus::Lock spiLock;
+  // Not the caller's to give back: the block is the holder's heap until its callback stops what lives there.
+  if (standingLend.held()) {
+    LOG_ERR("FBUF", "returnSecondary refused: the lend is a standing one (reclaimSecondaryBuffer asks its holder)");
+    return false;
+  }
   const bool ok = einkDisplay.returnSecondaryBuffer();
   LOG_INF("FBUF", "returnSecondary -> %d (hasSecondary=%d)", ok ? 1 : 0, einkDisplay.hasSecondaryBuffer() ? 1 : 0);
   return ok;
+}
+
+uint8_t* HalDisplay::lendSecondaryBufferStanding(size_t* size, const StandingLend::Reclaim reclaim) {
+  if (reclaim == nullptr || HalCapabilities::keepsSecondaryBuffer()) return nullptr;
+  HalSpiBus::Lock spiLock;  // as borrowSecondaryBuffer(), and so that no borrow comes between the lend and its holder
+  uint8_t* buf = einkDisplay.borrowSecondaryBuffer(size);
+  if (buf != nullptr && !standingLend.begin(reclaim)) {
+    einkDisplay.returnSecondaryBuffer();  // a standing lend already out: the display had nothing to lend anyway
+    buf = nullptr;
+  }
+  LOG_INF("FBUF", "lendSecondary standing -> %d (size=%lu)", buf ? 1 : 0,
+          static_cast<unsigned long>(buf && size ? *size : 0));
+  return buf;
+}
+
+bool HalDisplay::endStandingLend() {
+  HalSpiBus::Lock spiLock;
+  if (!standingLend.end()) {
+    LOG_ERR("FBUF", "endStandingLend: no standing lend out");
+    return false;
+  }
+  const bool ok = einkDisplay.returnSecondaryBuffer();
+  LOG_INF("FBUF", "standing lend ended -> %d (hasSecondary=%d)", ok ? 1 : 0, einkDisplay.hasSecondaryBuffer() ? 1 : 0);
+  return ok;
+}
+
+bool HalDisplay::standingLendHeld() const { return standingLend.held(); }
+
+bool HalDisplay::reclaimSecondaryBuffer() {
+  if (!standingLend.held()) return true;
+  const unsigned long start = millis();
+  const bool back = standingLend.reclaim();
+  if (back) {
+    LOG_INF("FBUF", "standing lend reclaimed in %lu ms", millis() - start);
+  } else {
+    LOG_ERR("FBUF", "standing lend NOT given back after %lu ms: the block stays lent", millis() - start);
+  }
+  return back;
 }
 
 void HalDisplay::setSingleBufferFastDiff(bool enabled) {
@@ -762,13 +834,13 @@ bool HalDisplay::fastRefreshNeedsHostFrame() const { return einkDisplay.fastRefr
 
 bool HalDisplay::asyncRefreshHoldsFrameBuffer() const { return einkDisplay.asyncRefreshHoldsFrameBuffer(); }
 
-bool HalDisplay::ghostsUnderFastRefresh() const { return einkDisplay.ghostsUnderFastRefresh(); }
-
 bool HalDisplay::refreshLeavesBusToCard() const {
   return HalCapabilities::sdUsesSpi() &&
          BoardConfig::ACTIVE.displayController != BoardConfig::DisplayController::LgfxEpd &&
          !einkDisplay.asyncRefreshHoldsFrameBuffer();
 }
+
+bool HalDisplay::cardReadableDuringRefresh() const { return einkDisplay.supportsAsyncRefresh(); }
 
 // A waveform is 0.5 to 1.7 s; the finish that follows is up to this much later than the BUSY edge.
 static constexpr uint32_t REFRESH_OFF_BUS_POLL_MS = 5;

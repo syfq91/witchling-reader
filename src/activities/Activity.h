@@ -1,4 +1,5 @@
 #pragma once
+#include <HalBlePool.h>  // CP_BLE_FRAMEBUFFER_POOL
 #include <Logging.h>
 
 #include <cassert>
@@ -16,6 +17,15 @@
 #include "RenderLock.h"
 #include "SerialTestApi.h"  // SERIAL_TEST_API
 
+// Activity::hasPendingScreenWork() is compiled where something asks it: the serial CMD:IDLE, and the C3's Bluetooth LE
+// radio, whose pool is the secondary framebuffer ([ble_c3] in platformio.ini). A virtual is a slot in every activity's
+// vtable, so builds with neither leave it out.
+#if SERIAL_TEST_API || CP_BLE_FRAMEBUFFER_POOL
+#define CP_SCREEN_WORK_QUERY 1
+#else
+#define CP_SCREEN_WORK_QUERY 0
+#endif
+
 class Activity {
   friend class ActivityManager;
 
@@ -28,6 +38,12 @@ class Activity {
   ActivityResultHandler resultHandler;
   ActivityResult result;
   ListRowTap::ActivationState listTapActivation;
+  // A sheet over the screen it was opened from (the light drawer, a confirmation, Quick Overrides, the dictionary's
+  // word select), set in its constructor. Opening one is not a refresh checkpoint, so it never pays an owed clean;
+  // closing it returns to the screen below, which does (RefreshPolicy.h). A field, not a virtual like
+  // overlaysScreenBelow(): it is needed on every board, where that one is compiled out with the touch layer and steers
+  // only the touch gate.
+  bool opensAsOverlay_ = false;
 
  private:
   // Set by ActivityManager when releaseBuriedState() dropped something: this activity can not be
@@ -74,6 +90,7 @@ class Activity {
   // while the host still owns the sectors.
   virtual bool requiresExclusiveStorageLoop() const { return false; }
   virtual bool isReaderActivity() const { return false; }
+  bool opensAsOverlay() const { return opensAsOverlay_; }
   // The reader's page controls take the input while this screen is on top: the reader actions set on buttons and
   // gestures come here (ActivityManager::currentIsReaderActivity()). The EPUB reader answers false while its bars are
   // open over the page and it draws them itself: they take the keys and the touch, as a screen pushed over it would.
@@ -113,13 +130,18 @@ class Activity {
   // Default: nothing beyond the activity's name, which the caller already writes.
   virtual void appendDebugState(std::string& /*out*/) const {}
 
-#if SERIAL_TEST_API
-  // For the serial CMD:IDLE (SerialTestApi). Both are called from the loop task WITHOUT the render
-  // lock; an activity that must lock to answer should Try and report busy when it cannot.
+#if CP_SCREEN_WORK_QUERY
+  // For ActivityManager::busyReason(), which the serial CMD:IDLE and the C3's Bluetooth LE radio ask. Called from the
+  // loop task WITHOUT the render lock, as hasPendingBackgroundWork() below; an activity that must lock to answer should
+  // Try and report busy when it cannot.
   //
   // True while what is on screen is about to change without input: the reader's page still being
-  // built, a page turn on its way to the panel. CMD:IDLE:SCREEN waits for it.
+  // built, a page turn on its way to the panel. CMD:IDLE:SCREEN waits for it, and so does the radio before it takes the
+  // secondary framebuffer back for its heap after a build (BleRadioPolicy::poolReady).
   virtual bool hasPendingScreenWork() { return false; }
+#endif
+#if SERIAL_TEST_API
+  // For the serial CMD:IDLE (SerialTestApi).
   // True while work the screen does on its own is running or about to start: a look-ahead section
   // build, a cover decode. A full CMD:IDLE waits for it too. Not skipLoopDelay(): the transfer
   // screens hold that for their whole life.
@@ -146,7 +168,10 @@ class Activity {
   // Called by ActivityManager when a globally-configured button action targets the
   // current activity. Override in reader activities to handle reader-specific actions.
   // Non-reader activities can ignore this (default is no-op).
-  virtual void onButtonAction(CrossPointSettings::BUTTON_ACTION) {}
+  // `pagesTurnedAhead`: for the ten-page jumps, the pages the same press's Short already turned
+  // (ButtonEventManager::shortGoesAheadOfDouble(): the Short does not wait for the Double); jump the
+  // rest. 0 for every other action and every other press.
+  virtual void onButtonAction(CrossPointSettings::BUTTON_ACTION, uint8_t /*pagesTurnedAhead*/) {}
 
   // Whether a reader-scoped `action` configured on `button` comes here through onButtonAction()
   // although this is not the reader. Off that screen the press normally falls through raw, so the
@@ -158,6 +183,13 @@ class Activity {
   // global Back bound there threw away the text in hand.
   virtual bool keepsConfirmGestures() const { return false; }
   virtual bool takesButtonAction(CrossPointSettings::BUTTON_ACTION, MappedInputManager::Button) const { return false; }
+#if CP_TOUCH_UI
+  // Every contact on this screen is its own: while it is on top the bound gestures (main.cpp, GestureEventManager) do
+  // not run. For a screen whose controls follow a finger, where a drag along a slider would otherwise also be the swipe
+  // a gesture is bound to, and a hold on a control in a corner the corner's action. Compiled out with the touch layer,
+  // as overlaysScreenBelow() is.
+  virtual bool keepsTouchContacts() const { return false; }
+#endif
 
   // A manual force refresh (a button or gesture bound to Force Refresh) while this activity is on
   // top. Return true when the activity repaints itself in `mode`; false lets main.cpp re-flush the

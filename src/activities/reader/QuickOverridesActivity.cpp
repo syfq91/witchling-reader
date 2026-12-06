@@ -35,6 +35,7 @@ QuickOverridesActivity::QuickOverridesActivity(
       pendingFontSizeNormalizationOverride(initialFontSizeNormalizationOverride),
       pendingInlineFootnotePreviewsOverride(initialInlineFootnotePreviewsOverride),
       pendingPublisherFontsOverride(initialPublisherFontsOverride) {
+  opensAsOverlay_ = true;
   buildMenuItems();
 }
 

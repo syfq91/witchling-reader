@@ -50,11 +50,37 @@ Fixtures:
   prog_full_420_base_rst.jpg  prog_full_420_base.jpg's picture, baseline, restart marker every 3
                      MCUs: with 13 MCUs a row, restarts fall inside rows and, every third row,
                      exactly on a row boundary -- where a parked TJpgDec decode resumes.
+  busy_444_base.jpg, busy_422_base.jpg  The same picture baseline at 4:4:4 (150x90) and 4:2:2
+                     (117x61): TJpgDec's 1x1 and 2x1 colour MCUs, part-filled at the right and
+                     bottom edges (pinned decode, JpegDecoderTest).
   thin_lines_prog.jpg    thin_lines_gray.jpg's picture as a progressive JPEG (libjpeg script).
                      Through JpegToFramebufferConverter it must keep every line: the DC-only
                      preview it replaced shows 1/8 resolution, where they all blur away.
   thin_hlines_gray.jpg   The same, transposed (32x600, horizontal lines): lines in the last
                      row of an MCU row need the carry across MCU rows, not just blocks.
+  thin_lines_gray_h2v2.jpg   thin_lines_gray.jpg with its frame header declaring a 2x2 sampling
+                     factor (0x22) for its one component, the entropy-coded data unchanged: a
+                     one-component scan is non-interleaved (T.81 A.2.2), one block an MCU whatever
+                     the factor, so it is the same picture (asserted below). Taken as a 2x2 MCU,
+                     75 x 4 blocks read as 38 x 2 MCUs of four ran past the data (JDR_FMT1), as a
+                     real book's 2048x231 chapter divider did.
+  thin_lines_gray_noeoi.jpg  thin_lines_gray.jpg without its final EOI marker: TJpgDec's 16-bit
+                     look-ahead ran off the end and its last MCUs failed (JDR_INP).
+  ramp_420_480.jpg   Baseline 4:2:0, 480x32, a grey ramp from black to white across. Drawn at 1:1
+                     for the B/W plane its MCU row is an 18-row dither band, 8,640 bytes: over the
+                     flat 8 KB the converter once allowed, which sent it to the 4-level Bayer
+                     (epub_pipeline JpegDownscaleTest).
+  thin_lines_gray_tbl1.jpg   thin_lines_gray.jpg with its Huffman tables relabelled 1 and its scan
+                     selecting table 1 (the same picture, asserted below). TJpgDec took table 0
+                     for the first component whatever the scan said: JDR_FMT1.
+  contrast_420_tbl_swapped.jpg  contrast_420.jpg with tables 0 and 1 swapped and the scan selecting
+                     1 for luma, 0 for chroma: the old decoder read luma with the chroma tables.
+  thin_lines_gray_h1v2.jpg   thin_lines_gray.jpg declaring 1x2 (0x12), as ImageMagick's
+                     `-sampling-factor 1x2` writes a gray file: TJpgDec refused any factor but
+                     0x11, 0x22 and 0x21 (JDR_FMT3, a placeholder) though it plays no part.
+  busy_gray.jpg      Baseline grayscale, 64x48 (8 x 6 blocks), busy_picture's content.
+  busy_gray_h2v2.jpg busy_gray.jpg declaring 0x22 the same way. Its blocks fill 4 x 3 MCUs of four
+                     exactly, so a 2x2 MCU decoded without an error, the blocks out of place.
   prog_420_dc_first.jpg  prog_full_420.jpg with its DC first scan (Al = 1) and its DC refinement merged
                      into one DC scan at Al = 0, every other scan as it was: DC complete in the first
                      scan, as in the real covers measured, where libjpeg's script completes it 55-80%
@@ -78,10 +104,19 @@ libs/assets/ProgressiveJpeg/test/host/run.py), each with its libjpeg luma as the
   prog_420_rst_row.jpg   4:2:0, 133x77, restart marker at every MCU row.
   prog_gray_rst.jpg      Grayscale, 101x63, restart marker every 5 blocks.
   prog_tiny_9x5.jpg      4:2:0, 9x5: smaller than one MCU.
+Hostile headers (review 2026-11-30); libjpeg refuses both, and each sent the interleaved DC loop past
+its band, writing past the decoder's workspace:
+  prog_gray_dupscan.jpg  prog_full_gray.jpg declaring 4x4 sampling, its first scan naming the one
+                     component twice (Ns = 2): an interleaved scan of a one-component frame.
+  prog_444_double_sof.jpg  prog_full_444_rst.jpg's picture, progressive 4:4:4 without restart markers
+                     (they stopped the decode before it overran), with a second SOF2 after the first,
+                     luma at 4x4: the geometry comes from the first frame header, the scans read the
+                     second.
   prog_noisy_420_index.jpg  Progressive 4:2:0, 400x300 of uniform random noise (about 123 KB): its index
                      scan polls for input every 32 KB, which no other fixture is large enough to reach. A
                      decode parked mid-index must keep polling there when it resumes (ImageParkTest).
 """
+import io
 import os
 from PIL import Image, ImageDraw
 
@@ -211,6 +246,10 @@ busy_picture(203, 141).save(os.path.join(HERE, "prog_full_420_base.jpg"), "JPEG"
                              progressive=False, optimize=False)
 busy_picture(203, 141).save(os.path.join(HERE, "prog_full_420_base_rst.jpg"), "JPEG", quality=90, subsampling=2,
                              progressive=False, optimize=False, restart_marker_blocks=3)
+busy_picture(150, 90).save(os.path.join(HERE, "busy_444_base.jpg"), "JPEG", quality=85, subsampling=0,
+                            progressive=False, optimize=False)
+busy_picture(117, 61).save(os.path.join(HERE, "busy_422_base.jpg"), "JPEG", quality=85, subsampling=1,
+                            progressive=False, optimize=False)
 busy_picture(157, 99, "L").save(os.path.join(HERE, "prog_full_gray.jpg"), "JPEG", quality=90,
                                  progressive=True, optimize=True)
 save_reference("prog_full_gray.jpg", "prog_full_gray.y.pgm")
@@ -499,6 +538,113 @@ with open(os.path.join(HERE, "prog_420_chroma_first.jpg"), "wb") as f:
     f.write(chroma_first_dc_scans(open(os.path.join(HERE, "prog_full_420.jpg"), "rb").read()))
 assert (Image.open(os.path.join(HERE, "prog_420_chroma_first.jpg")).convert("RGB").tobytes() ==
         Image.open(os.path.join(HERE, "prog_full_420.jpg")).convert("RGB").tobytes())
+
+
+# --- thin_lines_gray_h2v2.jpg / busy_gray_h2v2.jpg: a one-component frame declaring a sampling factor ---
+def with_declared_sampling(data, factor):
+    """The baseline one-component file with its frame header declaring `factor` for that component. The
+    component then spans the whole picture (H = Hmax, V = Vmax) and its scan stays non-interleaved, so the
+    entropy-coded data needs no change."""
+    segments = jpeg_segments(data)
+    index, sof = next((k, seg) for k, (marker, seg) in enumerate(segments) if marker == 0xC0)
+    assert sof[9] == 1 and sof[11] == 0x11, "a one-component frame sampled 1x1"
+    return rebuilt(data, segments, {index: [sof[:11] + bytes([factor]) + sof[12:]]})
+
+
+busy_picture(64, 48, "L").save(os.path.join(HERE, "busy_gray.jpg"), "JPEG", quality=90, progressive=False,
+                                optimize=False)
+for plain, declared, factor in (("thin_lines_gray.jpg", "thin_lines_gray_h2v2.jpg", 0x22),
+                                ("busy_gray.jpg", "busy_gray_h2v2.jpg", 0x22),
+                                ("thin_lines_gray.jpg", "thin_lines_gray_h1v2.jpg", 0x12)):
+    with open(os.path.join(HERE, plain), "rb") as f:
+        patched = with_declared_sampling(f.read(), factor)
+    with open(os.path.join(HERE, declared), "wb") as f:
+        f.write(patched)
+    # libjpeg reads the same picture from it.
+    assert (Image.open(os.path.join(HERE, declared)).tobytes() ==
+            Image.open(os.path.join(HERE, plain)).tobytes())
+
+# --- thin_lines_gray_noeoi.jpg: a complete file whose EOI is missing ---
+with open(os.path.join(HERE, "thin_lines_gray.jpg"), "rb") as f:
+    whole = f.read()
+assert whole.endswith(b"\xFF\xD9")
+with open(os.path.join(HERE, "thin_lines_gray_noeoi.jpg"), "wb") as f:
+    f.write(whole[:-2])
+
+
+# --- ramp_420_480.jpg: a B/W decode at 1:1 whose dither band is over 8 KB ---
+ramp = Image.new("L", (480, 32))
+ImageDraw.Draw(ramp)
+for x in range(480):
+    for y in range(32):
+        ramp.putpixel((x, y), x * 255 // 479)
+save_baseline_420(ramp, os.path.join(HERE, "ramp_420_480.jpg"), quality=90)
+
+
+# --- thin_lines_gray_tbl1.jpg / contrast_420_tbl_swapped.jpg: the Huffman tables the scan selects ---
+def with_huffman_ids(data, ids, selectors):
+    """The baseline file with every DHT table's id mapped through `ids` (old -> new, both classes) and the
+    scan's table selectors (DC << 4 | AC, one per component) set to `selectors`. The coded data is unchanged."""
+    segments = jpeg_segments(data)
+    replaced = {}
+    for index, (marker, seg) in enumerate(segments):
+        seg = bytearray(seg)
+        if marker == 0xC4:
+            p, end = 4, 2 + ((seg[2] << 8) | seg[3])
+            while p < end:
+                seg[p] = (seg[p] & 0xF0) | ids[seg[p] & 0x0F]
+                p += 17 + sum(seg[p + 1:p + 17])
+            replaced[index] = [bytes(seg)]
+        elif marker == 0xDA:
+            assert seg[4] == len(selectors), "one selector per component of the scan"
+            for k, selector in enumerate(selectors):
+                seg[6 + 2 * k] = selector
+            replaced[index] = [bytes(seg)]
+    return rebuilt(data, segments, replaced)
+
+
+for plain, relabelled, ids, selectors in (("thin_lines_gray.jpg", "thin_lines_gray_tbl1.jpg", {0: 1}, [0x11]),
+                                          ("contrast_420.jpg", "contrast_420_tbl_swapped.jpg", {0: 1, 1: 0},
+                                           [0x11, 0x00, 0x00])):
+    with open(os.path.join(HERE, plain), "rb") as f:
+        data = with_huffman_ids(f.read(), ids, selectors)
+    with open(os.path.join(HERE, relabelled), "wb") as f:
+        f.write(data)
+    # libjpeg reads the same picture from it.
+    assert (Image.open(os.path.join(HERE, relabelled)).tobytes() ==
+            Image.open(os.path.join(HERE, plain)).tobytes())
+
+
+# --- prog_gray_dupscan.jpg / prog_444_double_sof.jpg: hostile frame and scan headers ---
+def with_frame_sampling(segments, index, comp, factor):
+    """The SOF2 at `index` with component `comp` (0-based) declaring `factor`."""
+    sof = bytearray(segments[index][1])
+    sof[11 + 3 * comp] = factor
+    return bytes(sof)
+
+
+with open(os.path.join(HERE, "prog_full_gray.jpg"), "rb") as f:
+    gray = f.read()
+segments = jpeg_segments(gray)
+sof_index = next(k for k, (marker, _) in enumerate(segments) if marker == 0xC2)
+sos_index = next(k for k, (marker, _) in enumerate(segments) if marker == 0xDA)
+sos = segments[sos_index][1]
+assert sos[4] == 1, "a one-component scan"
+length, cs, tables = (sos[2] << 8) | sos[3], sos[5], sos[6]
+# Ns = 2 naming the same component twice; Ss, Se, Ah/Al and the entropy-coded data as they were.
+twice = bytes([0xFF, 0xDA]) + (length + 2).to_bytes(2, "big") + bytes([2, cs, tables, cs, tables]) + sos[7:]
+with open(os.path.join(HERE, "prog_gray_dupscan.jpg"), "wb") as f:
+    f.write(rebuilt(gray, segments, {sof_index: [with_frame_sampling(segments, sof_index, 0, 0x44)],
+                                     sos_index: [twice]}))
+
+colour_file = io.BytesIO()
+busy_picture(150, 90).save(colour_file, "JPEG", quality=85, subsampling=0, progressive=True, optimize=True)
+colour = colour_file.getvalue()
+segments = jpeg_segments(colour)
+sof_index = next(k for k, (marker, _) in enumerate(segments) if marker == 0xC2)
+with open(os.path.join(HERE, "prog_444_double_sof.jpg"), "wb") as f:
+    f.write(rebuilt(colour, segments, {sof_index: [segments[sof_index][1],
+                                                   with_frame_sampling(segments, sof_index, 0, 0x44)]}))
 
 print("Fixtures written to", HERE)
 for f in sorted(os.listdir(HERE)):

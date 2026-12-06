@@ -6,12 +6,16 @@
 #include <fcntl.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <map>
+#include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -32,6 +36,10 @@ class HalFile : public Print {
         isDir_(o.isDir_),
         hasName_(o.hasName_),
         name_(std::move(o.name_)),
+        entrySize_(o.entrySize_),
+        entryDate_(o.entryDate_),
+        entryTime_(o.entryTime_),
+        openStamp_(o.openStamp_),
         entries_(std::move(o.entries_)),
         next_(o.next_),
         dirPath_(std::move(o.dirPath_)) {
@@ -49,6 +57,10 @@ class HalFile : public Print {
       isDir_ = o.isDir_;
       hasName_ = o.hasName_;
       name_ = std::move(o.name_);
+      entrySize_ = o.entrySize_;
+      entryDate_ = o.entryDate_;
+      entryTime_ = o.entryTime_;
+      openStamp_ = o.openStamp_;
       entries_ = std::move(o.entries_);
       next_ = o.next_;
       dirPath_ = std::move(o.dirPath_);
@@ -80,6 +92,11 @@ class HalFile : public Print {
     fp_ = fopen(path.c_str(), "rb");
     applyStdioPolicy(fp_);
     if (fp_ && trackOpenPaths) openPaths[fp_] = path;
+    // SdFat reads the stamp from the directory entry the open found.
+    if (fp_) {
+      fatStamp(path, entryDate_, entryTime_);
+      openStamp_ = true;
+    }
     return fp_ != nullptr;
   }
 
@@ -125,9 +142,6 @@ class HalFile : public Print {
     return closeQuiet();
   }
 
-  // The real HalFile exposes the file's first cluster; host tests only need a stable value to mix.
-  uint32_t firstCluster() const { return 0; }
-
   // Directory handle, so tests can exercise code that walks the SD card
   // (DictionaryRegistry scans /dictionaries/*/ for index stems). Entries are
   // snapshotted and sorted at open time: std::filesystem iteration order is
@@ -141,7 +155,13 @@ class HalFile : public Print {
     isDir_ = true;
     dirPath_ = path;
     for (const auto& e : std::filesystem::directory_iterator(path, ec)) {
-      entries_.push_back({e.path().filename().string(), e.is_directory()});
+      DirEntry entry{e.path().filename().string(), e.is_directory()};
+      if (!entry.isDir) {
+        std::error_code sizeError;
+        entry.size = static_cast<uint64_t>(std::filesystem::file_size(e.path(), sizeError));
+      }
+      fatStamp(e.path(), entry.fatDate, entry.fatTime);  // a folder's entry carries a date too
+      entries_.push_back(std::move(entry));
     }
     std::sort(entries_.begin(), entries_.end(), [](const DirEntry& a, const DirEntry& b) { return a.name < b.name; });
     return true;
@@ -177,8 +197,12 @@ class HalFile : public Print {
   // is one call into SdFat under the storage lock, whatever its size. And file opens, each one a
   // directory walk there.
   static inline size_t calls = 0;
-  static inline size_t opens = 0;
-  // Test instrumentation for the anchor-spill abort case: record paths still open when removed.
+  // Paths removed through HalStorage::remove while a handle still held them open. On SdFat a handle that flushes into a
+  // removed file writes through a freed cluster chain (cluster 0 for a tail crossing a cluster boundary), so a
+  // remove-then-close order is a card-corruption bug; the host cannot see it (POSIX unlinks an open file; Windows
+  // refuses). Recorded, not enforced: a test asserts on it. Keyed by FILE* so a moved handle keeps its entry.
+  // Only while a test turns it on (TrackOpenPaths): the map's nodes and paths are heap the firmware does not have, and
+  // the heap-peak gate counts every allocation (about 1.4 KB at a build's peak with the section's files open).
   static inline bool trackOpenPaths = false;
   static inline std::vector<std::string> removedWhileOpen;
   static inline std::map<FILE*, std::string> openPaths;
@@ -188,6 +212,8 @@ class HalFile : public Print {
     }
     return false;
   }
+
+  static inline size_t opens = 0;
   // Folders opened by path: on the device each one searches its parent from the first entry.
   static inline size_t folderOpens = 0;
   // And flushes: on the device a sync writes the file's data and its directory entry out to the card.
@@ -230,9 +256,15 @@ class HalFile : public Print {
     return fp_ && fseek(fp_, static_cast<long>(pos), SEEK_SET) == 0;
   }
   bool seekSet(size_t pos) { return seek(pos); }
+  // As SdFat: seekCur is seekSet(curPosition() + offset), which refuses a position past the end of a
+  // file and leaves the position where it was (FatFile::seekSet). fseek allowed it, so a decoder that
+  // ignored the failure on the device (PngStreamDecoder's chunk walk) passed its tests here.
   bool seekCur(int64_t offset) {
     ++calls;
-    return fp_ && fseek(fp_, static_cast<long>(offset), SEEK_CUR) == 0;
+    if (!fp_) return false;
+    const int64_t target = static_cast<int64_t>(position()) + offset;
+    if (target < 0 || target > static_cast<int64_t>(fileSize())) return false;
+    return fseek(fp_, static_cast<long>(offset), SEEK_CUR) == 0;
   }
   bool seek64(uint64_t pos) { return fp_ && fseek(fp_, static_cast<long>(pos), SEEK_SET) == 0; }
   bool seekSet64(uint64_t pos) { return seek64(pos); }
@@ -256,7 +288,7 @@ class HalFile : public Print {
 
   size_t size() { return fileSize(); }
   size_t fileSize() {
-    if (!fp_) return 0;
+    if (!fp_) return hasName_ ? static_cast<size_t>(entrySize_) : 0;
     const long cur = ftell(fp_);
     fseek(fp_, 0, SEEK_END);
     const long sz = ftell(fp_);
@@ -266,22 +298,16 @@ class HalFile : public Print {
   uint64_t size64() { return fileSize(); }
   uint64_t fileSize64() { return fileSize(); }
 
-  size_t write(const uint8_t* data, size_t size) {
-    ++calls;
-    if (!fp_) return 0;
-    return fwrite(data, 1, size, fp_);
-  }
+  size_t write(const uint8_t* data, size_t size) { return write(static_cast<const void*>(data), size); }
   // Device SdFat accepts void*; Page.cpp writes char arrays through this.
   size_t write(const void* data, size_t size) {
     ++calls;
     if (!fp_) return 0;
     return fwrite(data, 1, size, fp_);
   }
-  size_t write(uint8_t c) override {
-    ++calls;
-    if (!fp_) return 0;
-    return fwrite(&c, 1, 1, fp_);
-  }
+  size_t write(uint8_t c) override { return write(static_cast<const void*>(&c), 1); }
+
+  void failOpen() { closeQuiet(); }
   void flush() {
     ++flushes;
     if (fp_) fflush(fp_);
@@ -294,7 +320,16 @@ class HalFile : public Print {
     return n;
   }
   bool rename(const char*) { return false; }
-  bool getModifyDateTime(uint16_t*, uint16_t*) { return false; }
+  bool getModifyDateTime(uint16_t* pdate, uint16_t* ptime) {
+    if (!(hasName_ || (fp_ != nullptr && openStamp_)) || pdate == nullptr || ptime == nullptr) return false;
+    *pdate = entryDate_;
+    *ptime = entryTime_;
+    return true;
+  }
+  // std::filesystem keeps no creation time: the write time stands in for it.
+  bool getCreateDateTime(uint16_t* pdate, uint16_t* ptime) { return getModifyDateTime(pdate, ptime); }
+  // A host file has no clusters: tests tell a replaced file from the old one by its content.
+  uint32_t firstCluster() { return 0; }
   bool isDirectory() const { return isDir_; }
   void rewindDirectory() { next_ = 0; }
   // One entry per call, exhausted-directory returns a falsy handle. A folder's
@@ -309,10 +344,28 @@ class HalFile : public Print {
     f.hasName_ = true;
     f.name_ = e.name;
     f.isDir_ = e.isDir;
+    f.entrySize_ = e.size;
+    f.entryDate_ = e.fatDate;
+    f.entryTime_ = e.fatTime;
     return f;
   }
 
  private:
+  // A file's last write as FAT date and time, in UTC: the stamp SdFat reads from a directory entry.
+  static void fatStamp(const std::filesystem::path& path, uint16_t& date, uint16_t& time) {
+    std::error_code ec;
+    const auto written = std::filesystem::last_write_time(path, ec);
+    date = 0;
+    time = 0;
+    if (ec) return;
+    const auto seconds = std::chrono::time_point_cast<std::chrono::seconds>(std::chrono::file_clock::to_sys(written));
+    const std::time_t t = std::chrono::system_clock::to_time_t(seconds);
+    const std::tm* tm = std::gmtime(&t);
+    if (tm == nullptr || tm->tm_year < 80) return;
+    date = static_cast<uint16_t>(((tm->tm_year - 80) << 9) | ((tm->tm_mon + 1) << 5) | tm->tm_mday);
+    time = static_cast<uint16_t>((tm->tm_hour << 11) | (tm->tm_min << 5) | (tm->tm_sec / 2));
+  }
+
   // close() without the device-parity check: for the destructor and the open helpers, which must
   // both tolerate a handle that was never opened.
   bool closeQuiet() {
@@ -330,6 +383,9 @@ class HalFile : public Print {
   struct DirEntry {
     std::string name;
     bool isDir = false;
+    uint64_t size = 0;
+    uint16_t fatDate = 0;
+    uint16_t fatTime = 0;
   };
 
   FILE* fp_ = nullptr;
@@ -337,6 +393,10 @@ class HalFile : public Print {
   bool isDir_ = false;
   bool hasName_ = false;
   std::string name_;
+  uint64_t entrySize_ = 0;  // a directory entry's size and FAT stamp, as SdFat's openNext gives them
+  uint16_t entryDate_ = 0;
+  uint16_t entryTime_ = 0;
+  bool openStamp_ = false;  // a file opened for reading by path has its stamp in the two above
   std::vector<DirEntry> entries_;
   size_t next_ = 0;
   std::string dirPath_;
@@ -344,17 +404,27 @@ class HalFile : public Print {
 
 using FsFile = HalFile;
 
-// Mirrors lib/hal/HalStorage.h: the OPDS Progression sync config at a per-book cache dir root.
 inline constexpr const char* kBookCacheStateFile = "opds_sync.json";
 
 class HalStorage {
  public:
-  bool openFileForRead(const char*, const std::string& path, HalFile& f) { return f.openForRead(path); }
-  bool openFileForRead(const char*, const char* path, HalFile& f) { return f.openForRead(path); }
-  bool openFileForWrite(const char*, const std::string& path, HalFile& f) { return f.openForWrite(path); }
-  bool openFileForWrite(const char*, const char* path, HalFile& f) { return f.openForWrite(path); }
-  bool openFileForUpdate(const char*, const std::string& path, HalFile& f) { return f.openForUpdate(path); }
-  bool openFileForUpdate(const char*, const char* path, HalFile& f) { return f.openForUpdate(path); }
+  bool openFileForRead(const char*, const std::string& path, HalFile& f) {
+    return f.openForRead(path);
+  }
+  bool openFileForRead(const char* m, const char* path, HalFile& f) { return openFileForRead(m, std::string(path), f); }
+  bool openFileForWrite(const char*, const std::string& path, HalFile& f) {
+    return f.openForWrite(path);
+  }
+  bool openFileForWrite(const char* m, const char* path, HalFile& f) {
+    return openFileForWrite(m, std::string(path), f);
+  }
+  bool openFileForUpdate(const char*, const std::string& path, HalFile& f) {
+    return f.openForUpdate(path);
+  }
+  bool openFileForUpdate(const char* m, const char* path, HalFile& f) {
+    return openFileForUpdate(m, std::string(path), f);
+  }
+
   bool exists(const char* path) { return std::filesystem::exists(path); }
   // The device counts the firmware's own writes, for caches keyed on the card's contents; a host
   // test changes its tree between runs, not under a cache.
@@ -364,7 +434,7 @@ class HalStorage {
   // so the host pipeline exercises the same code path the device runs.
   bool readFileToStream(const char* path, Print& out, size_t chunkSize = 256) {
     HalFile f;
-    if (!f.openForRead(path)) return false;
+    if (!openFileForRead("SD", path, f)) return false;
     std::vector<uint8_t> buf(chunkSize ? chunkSize : 256);
     for (;;) {
       const int n = f.read(buf.data(), buf.size());
@@ -379,7 +449,7 @@ class HalStorage {
   bool readFileToString(const char*, const std::string& path, size_t cap, std::string& out) {
     out.clear();
     HalFile f;
-    if (!f.openForRead(path) || f.isDirectory()) return false;
+    if (!openFileForRead("SD", path, f) || f.isDirectory()) return false;
     const size_t size = f.fileSize();
     if (size == 0 || size > cap) return false;
     out.resize(size);
@@ -390,52 +460,32 @@ class HalStorage {
     return recursive ? std::filesystem::create_directories(path, ec) : std::filesystem::create_directory(path, ec);
   }
   bool remove(const char* path) {
-    if (HalFile::trackOpenPaths && HalFile::isOpenPath(path)) HalFile::removedWhileOpen.emplace_back(path);
-    return std::filesystem::remove(path);
+    if (HalFile::isOpenPath(path)) HalFile::removedWhileOpen.emplace_back(path);
+    // error_code form: Windows refuses to unlink an open file and the throwing form would terminate the test.
+    std::error_code ec;
+    return std::filesystem::remove(path, ec) && !ec;
   }
   bool rename(const char* oldPath, const char* newPath) {
     std::error_code ec;
     std::filesystem::rename(oldPath, newPath, ec);
     return !ec;
   }
-  // Device parity: with keepFile, a file of that name at the root of `path` survives the wipe and
-  // the directory is recreated around it if the wipe took the directory down.
-  bool removeDir(const char* path, const char* keepFile = nullptr) {
-    namespace fs = std::filesystem;
-    const fs::path dir(path);
+  bool removeDir(const char* path) {
     std::error_code ec;
-
-    if (keepFile == nullptr) {
-      fs::remove_all(dir, ec);
-      return !ec;
-    }
-
-    const fs::path kept = dir / keepFile;
-    const fs::path stashed = std::string(path) + "." + keepFile + ".stashed";
-    const bool hadKept = fs::exists(kept, ec);
-    if (hadKept) {
-      ec.clear();
-      fs::remove(stashed, ec);
-      ec.clear();
-      fs::rename(kept, stashed, ec);
-      if (ec) return false;
-    }
-
-    ec.clear();
-    fs::remove_all(dir, ec);
-    const bool wiped = !ec;
-
-    if (hadKept) {
-      ec.clear();
-      const bool dirGone = !fs::exists(dir, ec);
-      ec.clear();
-      if (dirGone) {
-        fs::create_directories(dir, ec);
-        if (ec) return false;
-      }
-      fs::rename(stashed, kept, ec);
-      if (ec) return false;
-    }
+    std::filesystem::remove_all(path, ec);
+    return !ec;
+  }
+  bool removeDirKeeping(const char* path, const char* keepFile) {
+    if (!keepFile || !*keepFile) return removeDir(path);
+    const std::string kept = std::string(path) + "/" + keepFile;
+    if (!exists(kept.c_str())) return removeDir(path);
+    const std::string stashed = std::string(path) + ".keep.tmp";
+    std::error_code ec;
+    std::filesystem::rename(kept, stashed, ec);
+    if (ec) return false;
+    const bool wiped = removeDir(path);
+    mkdir(path, true);
+    std::filesystem::rename(stashed, kept, ec);
     return wiped;
   }
   using oflag_t = int;
@@ -469,6 +519,7 @@ class HalStorage {
     static HalStorage i;
     return i;
   }
+
 };
 
 #define Storage HalStorage::getInstance()

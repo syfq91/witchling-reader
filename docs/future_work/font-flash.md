@@ -120,15 +120,3 @@ since (#880). Take the `Flash:` line of a fresh `pio run -e default` before deci
 and regenerate the built-in fonts, or leave both alone; either way one `SECTION_FILE_VERSION` bump. crosspoint-reader
 #4431, Georg Kaindl (@gkaindl). For the kern: make the draw side round as the measure does (pixels move, layout does
 not), or the measure side as the draw does (words move, a `SECTION_FILE_VERSION` bump), or leave both.
-
-## The C3 sdkconfig trim (CrossPoint #4212): decide
-
-**Open.** Upstream's draft compiles out unused network and crypto features on the C3: about -145 KB of flash (about two
-font-cache MMU pages) and -2.7 KB of static RAM. IPv6, 802.11k/v/r, PPP and NAPT, SoftAP WPA3 and some mbedTLS curves
-go; HTTPS is unaffected (TLS is wolfSSL here), and the WPA3 client stays. Our `[firmware_tuned]` block spells the
-option `custom_sdk_config`, so it is inert, by a recorded decision (the NOTE on `[firmware_tuned]` in `platformio.ini`;
-the option pioarduino reads is `custom_sdkconfig`).
-
-**Next step.** Decide whether to switch on the from-source C3 sdkconfig (and fix the name): it costs a core rebuild in
-every build and a Wi-Fi, hotspot and TLS pass on a device. crosspoint-reader #4212 (still a draft), Arthur Tazhitdinov
-(@osteotek).

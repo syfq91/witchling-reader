@@ -124,6 +124,7 @@ add_executable(EpubPipelineTest
   SpinePageIndexTest.cpp
   FootnotePreviewStoreTest.cpp
   FootnoteResolveSliceTest.cpp
+  FootnotePageTest.cpp
   ParagraphAnchorTest.cpp
   SavedPositionRestoreTest.cpp
   KeptReadingStateTest.cpp
@@ -170,8 +171,12 @@ add_executable(EpubPipelineTest
   SaxStateInArenaTest.cpp
   OwnedBuildRegionTest.cpp
   JpegDownscaleTest.cpp
+  PngDownscaleTest.cpp
+  JpegAreaAverageTest.cpp
+  JpegMcuRowStripTest.cpp
   CompanionCacheTest.cpp
   ImageParkTest.cpp
+  ImageFileFaultTest.cpp
   StoredEntryDecodeTest.cpp
   PlaceholderOnlyScopeTest.cpp
   Gray8PictureTest.cpp
@@ -230,6 +235,7 @@ target_compile_definitions(EpubPipelineTest PRIVATE
   CORPUS_DIR="${REPO_ROOT}/test/epubs"
   GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/goldens"
   JPEG_FIXTURE_DIR="${REPO_ROOT}/test/jpeg_decoder/fixtures"
+  PNG_FIXTURE_DIR="${REPO_ROOT}/test/png_decoder/fixtures"
   FONT_FIXTURE_DIR="${REPO_ROOT}/lib/EpdFont/builtinFonts/source"
   HYPHENATION_PACK_DIR="${REPO_ROOT}/assets/sd-fonts"
   ENABLE_SERIAL_LOG=1

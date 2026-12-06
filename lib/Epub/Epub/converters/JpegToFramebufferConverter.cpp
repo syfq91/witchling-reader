@@ -8,6 +8,7 @@
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <HalSystem.h>  // feedWatchdog()
+#include <HeapFit.h>
 #include <ImageScale.h>
 #include <Logging.h>
 #include <Memory.h>
@@ -186,6 +187,13 @@ struct JpegContext {
   // implies banding is active; sized dstWidth * ditherBandCapacityRows.
   std::unique_ptr<uint8_t[]> ditherBand;
   int ditherBandCapacityRows{0};
+
+  // A baseline decode's row of MCUs, gathered from TJpgDec's blocks by tjpgOutput and handed to emitGrayBlock as one
+  // full-width block, as the progressive decoder hands over its bands: one call, one area pass and one band flush a
+  // row instead of one per MCU (34,050 calls for a 1200x1813 picture at 1/2, about a third of its decode on the X3).
+  // Null where the heap could not spare it: block by block, as before.
+  std::unique_ptr<uint8_t[]> mcuRowStrip;
+  int mcuRowStripRows{0};
   int ditherBandTop{-1};      // dst Y of band row 0; -1 = no band currently open
   int ditherBandUsedRows{0};  // rows actually spanned by the open band (<= capacity)
   int ditherBandXStart{0};    // union of visible dst-X ranges written into the band
@@ -242,6 +250,9 @@ uint8_t ditherGray(JpegContext& ctx, uint8_t gray, int localX, int outX, int out
   if (ctx.atkinson1BitDitherer) {
     return ctx.atkinson1BitDitherer->processPixel(gray, localX) ? 3 : 0;
   }
+  // A B/W decode without the band Atkinson needs (or its rows): still two levels, never the 4-level Bayer below,
+  // whose levels 1 and 2 the B/W plane draws black.
+  if (ctx.config && ctx.config->monochromeOutput) return applyBayerDither1Bit(gray, outX, outY);
 
   if (!ctx.config || !ctx.config->useDithering) {
     return quantizeGray4Level(gray);
@@ -273,6 +284,9 @@ uint8_t ditherGray(JpegContext& ctx, uint8_t gray, int localX, int outX, int out
   if (ctx.atkinson1BitDitherer) {
     return ctx.atkinson1BitDitherer->processPixel(gray, localX) ? 3 : 0;
   }
+  // A B/W decode without the band Atkinson needs (or its rows): still two levels, never the 4-level Bayer below,
+  // whose levels 1 and 2 the B/W plane draws black.
+  if (ctx.config && ctx.config->monochromeOutput) return applyBayerDither1Bit(gray, outX, outY);
   (void)localX;
   return applyBayerDither4Level(gray, outX, outY);
 }
@@ -358,16 +372,30 @@ void flushDitherBand(JpegContext& ctx) {
 struct TJpgSession {
   FsFile* file{nullptr};
   JpegContext* ctx{nullptr};
+  bool endMarkerGiven{false};  // tjpgInput's EOI at the end of the file, handed out once
 };
 
 // TJpgDec stream input. When buff is non-null, read ndata bytes into it; when null,
 // remove (skip) ndata bytes from the stream. Returns the number of bytes consumed.
 size_t tjpgInput(JDEC* jd, uint8_t* buff, size_t ndata) {
-  FsFile* f = static_cast<TJpgSession*>(jd->device)->file;
+  auto* session = static_cast<TJpgSession*>(jd->device);
+  FsFile* f = session->file;
   if (!f) return 0;
   if (buff) {
     const int n = f->read(buff, ndata);
-    return n > 0 ? static_cast<size_t>(n) : 0;
+    if (n > 0) return static_cast<size_t>(n);
+    // At the end of the file, not short of it: an EOI marker, once. TJpgDec reads 16 bits ahead, so a file whose
+    // encoder left the EOI out lost its last MCUs to JDR_INP, a framed gap; after any marker TJpgDec stuffs bits,
+    // which carries it to the end. A file cut inside its data still fails, on those stuffed bits (no code is all
+    // ones) at the end of its input: the file's fault, framed and remembered as before (FailedDecodeFixture). A
+    // read that stops short of the end is the card's: 0 and JDR_INP, as before.
+    if (n == 0 && ndata >= 2 && !session->endMarkerGiven && f->position() >= f->size()) {
+      session->endMarkerGiven = true;
+      buff[0] = 0xFF;
+      buff[1] = 0xD9;
+      return 2;
+    }
+    return 0;
   }
   if (!f->seek(f->position() + static_cast<uint32_t>(ndata))) return 0;
   return ndata;
@@ -375,8 +403,8 @@ size_t tjpgInput(JDEC* jd, uint8_t* buff, size_t ndata) {
 
 // TJpgDec work area. With JD_FASTDECODE=2 the huffman LUTs (~6 KB for a colour JPEG)
 // are carved from this pool on top of the ~3 KB base tables/buffers; 12 KB leaves
-// headroom and still beats JPEGDEC's ~20 KB struct. (jd_prepare returns JDR_MEM1 and
-// we fail gracefully if an unusual image needs more.)
+// headroom and still beats JPEGDEC's ~20 KB struct. A file whose headers need more gets
+// JDR_MEM1 from jd_prepare: the file's fault, drawn as a framed gap (decodeToFramebuffer).
 constexpr size_t TJPG_WORK_POOL_SIZE = 12 * 1024;
 
 // A decoder's working block (TJpgDec's work pool, or the progressive decoder's workspace), drawn
@@ -660,27 +688,66 @@ struct AreaBlock {
   int xs, xe, ys, ye;
 };
 
-// Coverage-weighted sum of the block's pixels under dst pixel (d, r)'s footprint, clamped to
-// the block. Adds to sum/weight (weights 8.8 per axis).
-void areaContribution(const JpegContext& ctx, const AreaBlock& b, const int d, const int r, uint32_t& sum,
-                      uint32_t& weight) {
-  const int32_t x0 = std::max(d * ctx.invScaleFPX, b.leftFP);
-  const int32_t x1 = std::min((d + 1) * ctx.invScaleFPX, b.rightFP);
+// The block's source rows under dst row r's footprint, clamped to the block, with their weights (8.8). Worked out once
+// per dst row: a footprint row is 1/fine source rows and MAX_AREA_INV_FP keeps that under 12, so at most 13 of them.
+struct AreaRowTaps {
+  static constexpr int MAX = 13;
+  const uint8_t* rows[MAX]{};
+  uint16_t weights[MAX]{};
+  int count{0};
+  uint32_t weightSum{0};
+};
+
+void areaRowTaps(const JpegContext& ctx, const AreaBlock& b, const int r, AreaRowTaps& taps) {
+  taps.count = 0;
+  taps.weightSum = 0;
   const int32_t y0 = std::max(r * ctx.invScaleFPY, b.topFP);
   const int32_t y1 = std::min((r + 1) * ctx.invScaleFPY, b.bottomFP);
-  if (x1 <= x0 || y1 <= y0) return;
-  const int blockX = b.leftFP >> FP_SHIFT;
+  if (y1 <= y0) return;
   const int blockY = b.topFP >> FP_SHIFT;
-  for (int32_t iy = y0 >> FP_SHIFT; (iy << FP_SHIFT) < y1; iy++) {
+  for (int32_t iy = y0 >> FP_SHIFT; (iy << FP_SHIFT) < y1 && taps.count < AreaRowTaps::MAX; iy++) {
     const uint32_t wy = static_cast<uint32_t>(std::min((iy + 1) << FP_SHIFT, y1) - std::max(iy << FP_SHIFT, y0)) >> 8;
-    const uint8_t* srcRow = &b.pixels[(iy - blockY) * b.stride];
-    for (int32_t ix = x0 >> FP_SHIFT; (ix << FP_SHIFT) < x1; ix++) {
-      const uint32_t wx = static_cast<uint32_t>(std::min((ix + 1) << FP_SHIFT, x1) - std::max(ix << FP_SHIFT, x0)) >> 8;
-      const uint32_t w = wx * wy;
-      sum += w * srcRow[ix - blockX];
-      weight += w;
-    }
+    taps.rows[taps.count] = &b.pixels[(iy - blockY) * b.stride];
+    taps.weights[taps.count] = static_cast<uint16_t>(wy);
+    taps.weightSum += wy;
+    ++taps.count;
   }
+}
+
+// Coverage-weighted sum of the block's pixels under dst pixel (d, r)'s footprint, clamped to the block, r's rows given
+// as taps. Adds to sum/weight (weights 8.8 per axis). A footprint column is a partial first source column, whole ones
+// (weight 256) and a partial last one, so the sum is taken row by row from those three. This used to work out the
+// weight of every source pixel (wx * wy) with a min and a max per axis, for every output pixel: the same integers, so
+// sum and weight, and the pixels, come out identical. Inlined: at -Os GCC keeps it out of line, and a call per output
+// pixel with sum and weight passed through memory cost more than the arithmetic.
+[[gnu::always_inline]] inline void areaContribution(const JpegContext& ctx, const AreaBlock& b, const AreaRowTaps& taps,
+                                                    const int d, uint32_t& sum, uint32_t& weight) {
+  if (taps.count == 0) return;
+  const int32_t x0 = std::max(d * ctx.invScaleFPX, b.leftFP);
+  const int32_t x1 = std::min((d + 1) * ctx.invScaleFPX, b.rightFP);
+  if (x1 <= x0) return;
+  const int32_t first = x0 >> FP_SHIFT;
+  const int32_t last = (x1 - 1) >> FP_SHIFT;  // the last column with (ix << FP_SHIFT) < x1
+  const int offset = first - (b.leftFP >> FP_SHIFT);
+  uint32_t s = 0;
+  if (first == last) {
+    const uint32_t wx = static_cast<uint32_t>(x1 - x0) >> 8;
+    for (int k = 0; k < taps.count; k++) s += taps.weights[k] * taps.rows[k][offset];
+    sum += s * wx;
+    weight += wx * taps.weightSum;
+    return;
+  }
+  const uint32_t wFirst = static_cast<uint32_t>(((first + 1) << FP_SHIFT) - x0) >> 8;
+  const uint32_t wLast = static_cast<uint32_t>(x1 - (last << FP_SHIFT)) >> 8;
+  const int span = last - first;
+  for (int k = 0; k < taps.count; k++) {
+    const uint8_t* p = taps.rows[k] + offset;
+    uint32_t whole = 0;
+    for (int i = 1; i < span; i++) whole += p[i];
+    s += taps.weights[k] * (wFirst * p[0] + (whole << 8) + wLast * p[span]);
+  }
+  sum += s;
+  weight += (wFirst + (static_cast<uint32_t>(span - 1) << 8) + wLast) * taps.weightSum;
 }
 
 // First block of an MCU row: forget the previous row's column carry and open the slot this
@@ -702,12 +769,14 @@ void areaEndBlock(JpegContext& ctx, const AreaBlock& b) {
   if (b.xe < ctx.dstWidth) {
     // A block that owns no column passes the carry it received on, plus its own share.
     const bool continues = b.xs == b.xe && carry->rowCol == b.xs;
+    AreaRowTaps taps;
     for (int r = std::max(b.ys, 0); r < std::min(b.ye, ctx.dstHeight); r++) {
       const int i = r - b.ys;
       if (i >= AreaCarry::MAX_ROWS) break;
       uint32_t sum = continues ? carry->rowSum[i] : 0;
       uint32_t weight = continues ? carry->rowWeight[i] : 0;
-      areaContribution(ctx, b, b.xe, r, sum, weight);
+      areaRowTaps(ctx, b, r, taps);
+      areaContribution(ctx, b, taps, b.xe, sum, weight);
       carry->rowSum[i] = sum;
       carry->rowWeight[i] = weight;
     }
@@ -719,10 +788,12 @@ void areaEndBlock(JpegContext& ctx, const AreaBlock& b) {
   if (b.ye < ctx.dstHeight) {
     AreaCarry::PendingRow* slot = carry->slotFor(b.ye);
     if (!slot) return;
+    AreaRowTaps taps;
+    areaRowTaps(ctx, b, b.ye, taps);
     for (int d = std::max(b.xs, 0); d <= std::min(b.xe, ctx.dstWidth - 1); d++) {
       uint32_t sum = 0;
       uint32_t weight = 0;
-      areaContribution(ctx, b, d, b.ye, sum, weight);
+      areaContribution(ctx, b, taps, d, sum, weight);
       AreaCarry::add(*slot, d, sum, weight);
     }
   }
@@ -1005,6 +1076,7 @@ int emitGrayBlock(JpegContext& ctxRef, const uint8_t* pixels, int blockX, int bl
   AreaCarry* carry = ctx->areaCarry.get();
   AreaCarry::PendingRow* above = carry ? carry->slotFor(area.ys) : nullptr;
   const bool takeRowCarry = carry && carry->rowCol == area.xs;
+  AreaRowTaps taps;
 
   for (int dstY = dstYStart; dstY < dstYEnd; dstY++) {
     const int outY = cfgY + dstY;
@@ -1022,33 +1094,56 @@ int emitGrayBlock(JpegContext& ctxRef, const uint8_t* pixels, int blockX, int bl
     if (ly < 0) ly = 0;
     if (ly >= blockH) ly = blockH - 1;
     const uint8_t* row = &pixels[ly * stride];
-    const int carryIndex = dstY - area.ys;
 
-    for (int dstX = dstXStart; dstX < dstXEnd; dstX++) {
-      const int outX = cfgX + dstX;
-      const int32_t srcFxFP = dstX * invScaleFPX;
-      int lx = (srcFxFP >> FP_SHIFT) - blockX;
-      if (lx < 0) lx = 0;
-      if (lx >= validW) lx = validW - 1;
-      uint8_t gray = row[lx];
-
-      if (ctx->areaAverage) {
-        uint32_t sum = 0;
-        uint32_t weight = 0;
-        areaContribution(*ctx, area, dstX, dstY, sum, weight);
-        if (takeRowCarry && dstX == area.xs && carryIndex < AreaCarry::MAX_ROWS) {
-          sum += carry->rowSum[carryIndex];
-          weight += carry->rowWeight[carryIndex];
-        }
-        if (above && dstY == area.ys) {
-          const uint32_t w = above->weight[dstX];
-          sum += (static_cast<uint32_t>(above->mean[dstX]) * w) << 8;
-          weight += w << 8;
-        }
-        if (weight > 0) gray = static_cast<uint8_t>((sum + weight / 2) / weight);
+    if (!ctx->areaAverage) {
+      for (int dstX = dstXStart; dstX < dstXEnd; dstX++) {
+        int lx = ((dstX * invScaleFPX) >> FP_SHIFT) - blockX;
+        if (lx < 0) lx = 0;
+        if (lx >= validW) lx = validW - 1;
+        sinkPixel(dstX, dstY, cfgX + dstX, outY, row[lx]);
       }
+      continue;
+    }
 
-      sinkPixel(dstX, dstY, outX, outY, gray);
+    areaRowTaps(*ctx, area, dstY, taps);
+    const int carryIndex = dstY - area.ys;
+    // The dither band's row for this dst row, as sinkPixel finds it per pixel (null: outside the band, dropped). The
+    // band is the reader's B/W decode, the common case, and sinkPixel is a call per pixel at -Os.
+    uint8_t* bandRow = nullptr;
+    if (useBand) {
+      const int r = dstY - ctx->ditherBandTop;
+      if (r >= 0 && r < ctx->ditherBandCapacityRows) {
+        bandRow = &ctx->ditherBand[static_cast<size_t>(r) * static_cast<size_t>(ctx->dstWidth)];
+      }
+    }
+    for (int dstX = dstXStart; dstX < dstXEnd; dstX++) {
+      uint32_t sum = 0;
+      uint32_t weight = 0;
+      areaContribution(*ctx, area, taps, dstX, sum, weight);
+      if (takeRowCarry && dstX == area.xs && carryIndex < AreaCarry::MAX_ROWS) {
+        sum += carry->rowSum[carryIndex];
+        weight += carry->rowWeight[carryIndex];
+      }
+      if (above && dstY == area.ys) {
+        const uint32_t w = above->weight[dstX];
+        sum += (static_cast<uint32_t>(above->mean[dstX]) * w) << 8;
+        weight += w << 8;
+      }
+      // A pixel no source pixel reaches (weight 0) keeps the nearest one, as before.
+      uint8_t gray;
+      if (weight > 0) {
+        gray = static_cast<uint8_t>((sum + weight / 2) / weight);
+      } else {
+        int lx = ((dstX * invScaleFPX) >> FP_SHIFT) - blockX;
+        if (lx < 0) lx = 0;
+        if (lx >= validW) lx = validW - 1;
+        gray = row[lx];
+      }
+      if (useBand) {
+        if (bandRow) bandRow[dstX] = gray;
+      } else {
+        sinkPixel(dstX, dstY, cfgX + dstX, outY, gray);
+      }
     }
   }
 
@@ -1065,7 +1160,17 @@ int tjpgOutput(JDEC* jd, void* bitmap, JRECT* rect) {
   if (!ctx) return 0;
   const int validW = rect->right - rect->left + 1;
   const int blockH = rect->bottom - rect->top + 1;
-  return emitGrayBlock(*ctx, static_cast<const uint8_t*>(bitmap), rect->left, rect->top, validW, blockH, validW);
+  const auto* pixels = static_cast<const uint8_t*>(bitmap);
+  const int stripW = ctx->scaledSrcWidth;
+  if (!ctx->mcuRowStrip || blockH > ctx->mcuRowStripRows || rect->left + validW > stripW) {
+    return emitGrayBlock(*ctx, pixels, rect->left, rect->top, validW, blockH, validW);
+  }
+  // Gather the row of MCUs (JpegContext::mcuRowStrip); its last MCU sends the row on whole. TJpgDec outputs a row's
+  // MCUs left to right, all of one height, and only stops between rows (jd_decomp_rows), so a row is never split.
+  uint8_t* to = ctx->mcuRowStrip.get() + rect->left;
+  for (int r = 0; r < blockH; ++r) memcpy(to + static_cast<size_t>(r) * stripW, pixels + r * validW, validW);
+  if (rect->left + validW < stripW) return 1;
+  return emitGrayBlock(*ctx, ctx->mcuRowStrip.get(), 0, rect->top, stripW, blockH, stripW);
 }
 
 bool progressiveOutput(void* user, uint16_t y, const uint8_t* grayscale, uint16_t width) {
@@ -1147,7 +1252,10 @@ void configureResample(JpegContext& ctx, const bool allowAreaAverage) {
 // its region back on every page turn, and in runs 18-21 (X3) it threw away 73 s of preempted
 // decodes against 54 s it completed; one image restarted five times.
 namespace park {
-constexpr uint32_t MAGIC = 0x314B504A;  // "JPK1"
+// "JPK2": TJpgDec decodes a one-component frame one block per MCU (tjpgd.c, jd_prepare). A grayscale 0x22 decode
+// parked before that holds rows with their blocks out of place and, for an odd block width, an entropy position
+// the new row size does not reach: it starts over.
+constexpr uint32_t MAGIC = 0x324B504A;
 enum Kind : uint8_t { KIND_PROGRESSIVE = 1, KIND_BASELINE = 2 };
 enum Flag : uint16_t {
   F_MONOCHROME = 1 << 0,
@@ -1189,6 +1297,18 @@ struct BaselineState {
   uint8_t dbit;
   uint8_t marker;
 };
+
+// The checkpoint's TJpgDec cursor is one jd_decomp_rows() could have left between two rows of MCUs:
+// started and not done, at the top of an MCU row inside the image, inside the restart interval. A
+// damaged checkpoint holds any value (image decoder review 2026-11-30, S4).
+bool baselineSound(const BaselineState& b, const JDEC& jd) {
+  const JDCURSOR& c = b.cursor;
+  return c.started == 1 && c.done == 0 && c.y < jd.height && c.y % (jd.msy * 8u) == 0 && c.rst <= jd.nrst;
+}
+
+// A carried row number: a row of the picture, or -1 for none. The Atkinson row walks forward to the
+// next row one step at a time (prepareOneBitDitherRow), so a damaged one could stall the decode.
+bool rowSound(const int32_t row, const JpegContext& ctx) { return row >= -1 && row <= ctx.dstHeight; }
 
 template <typename T>
 bool writeAll(FsFile& f, const T* p, const size_t count) {
@@ -1279,7 +1399,8 @@ bool readSink(FsFile& f, JpegContext& ctx) {
     AreaCarry& carry = *ctx.areaCarry;
     for (AreaCarry::PendingRow& slot : carry.pending) {
       int32_t row = -1;
-      if (!readAll(f, &row, 1) || !readAll(f, slot.weight.get(), static_cast<size_t>(carry.width)) ||
+      if (!readAll(f, &row, 1) || !rowSound(row, ctx) ||
+          !readAll(f, slot.weight.get(), static_cast<size_t>(carry.width)) ||
           !readAll(f, slot.mean.get(), static_cast<size_t>(carry.width))) {
         return false;
       }
@@ -1288,12 +1409,12 @@ bool readSink(FsFile& f, JpegContext& ctx) {
   }
   if (ctx.atkinson1BitDitherer) {
     int32_t row = -1;
-    if (!readAll(f, &row, 1) || !readDither(f, *ctx.atkinson1BitDitherer)) return false;
+    if (!readAll(f, &row, 1) || !rowSound(row, ctx) || !readDither(f, *ctx.atkinson1BitDitherer)) return false;
     ctx.oneBitDitherRow = row;
   }
   if (ctx.companion) {
     int32_t row = -1;
-    if (!readAll(f, &row, 1)) return false;
+    if (!readAll(f, &row, 1) || !rowSound(row, ctx)) return false;
     ctx.companion->row = row;
     if (ctx.companion->atkinson1Bit && !readDither(f, *ctx.companion->atkinson1Bit)) return false;
   }
@@ -1354,27 +1475,6 @@ bool parkDecode(JpegContext& ctx, const RenderConfig& config, Header header, Wri
   return ok;
 }
 }  // namespace park
-
-// Draw a simple bordered placeholder where an undecodable (non-baseline) JPEG would
-// have gone, so the layout shows a framed gap rather than a silent blank. The decode's result:
-// true, the picture's place is taken care of. Not for a native-gray decode (RenderConfig::gray8),
-// which writes nothing but samples: false, and the caller keeps what the B/W pass drew there.
-bool framedGap(GfxRenderer& renderer, const RenderConfig& config) {
-  if (HalDisplay::kMayLendGray8Canvas && config.gray8) return false;
-  const int w = config.maxWidth;
-  const int h = config.maxHeight;
-  if (w <= 0 || h <= 0) return true;
-  // A cache-only decode (the reader's image lane) must leave the displayed frame alone; the raw
-  // pixel writers already see a zero-row window, this box would not.
-  if (renderer.getWriteRows() == 0) return true;
-  if (config.x < 0 || config.y < 0 || config.x + w > renderer.getScreenWidth() ||
-      config.y + h > renderer.getScreenHeight()) {
-    return true;
-  }
-  constexpr int BORDER = 1;
-  renderer.drawRect(config.x, config.y, w, h, BORDER, true);
-  return true;
-}
 
 }  // namespace
 
@@ -1606,9 +1706,12 @@ bool JpegToFramebufferConverter::decodeToFramebuffer(const std::string& imagePat
     if (jr != JDR_OK) {
       LOG_ERR("JPG", "TJpgDec prepare failed (jr=%d): %s", jr, imagePath.c_str());
       // A file cut inside its headers, or whose headers are damaged or of a kind TJpgDec does not take: the file's
-      // fault, drawn as the progressive equivalents are. A read that stopped short of the end is the card's.
-      const bool headerFault =
-          jr == JDR_FMT1 || jr == JDR_FMT2 || jr == JDR_FMT3 || (jr == JDR_INP && file.position() >= file.size());
+      // fault, drawn as the progressive equivalents are. A read that stopped short of the end is the card's. So are
+      // headers that do not fit the work pool (JDR_MEM1) or a segment that does not fit its input buffer (JDR_MEM2):
+      // the pool is a fixed TJPG_WORK_POOL_SIZE whatever the heap holds, so the next try fails the same way. Counted
+      // as memory, such a picture stayed blank and was decoded again on every pass (image decoder review, C8).
+      const bool headerFault = jr == JDR_FMT1 || jr == JDR_FMT2 || jr == JDR_FMT3 || jr == JDR_MEM1 || jr == JDR_MEM2 ||
+                               (jr == JDR_INP && file.position() >= file.size());
       file.close();
       if (!headerFault) return false;
       image_scratch::noteDecodeFailed();
@@ -1770,24 +1873,28 @@ bool JpegToFramebufferConverter::decodeToFramebuffer(const std::string& imagePat
 
   bool ditherBandReady = false;
   if (wantsStatefulDither && destWidth > 0) {
-    // Budget: keep well under the headroom left after the 12KB TJpgDec work pool
-    // and up to 24KB PixelCache band on a page that may have only ~55KB free.
+    // A band up to DITHER_BAND_MAX_BYTES is always asked for. A larger one -- a 4:2:0 MCU row is 16 source rows,
+    // so 18 rows at about 1:1, 8.6 KB at 480 px; an upscale is taller -- when the heap holds a block for it and
+    // DITHER_BAND_HEADROOM_BYTES besides, for what the decode allocates after it (the ditherer and carry rows, about
+    // 6-9 KB at 500 px). A flat 8 KB refused the common X3 case outright: a 480-528 px 4:2:0 picture at about 1:1
+    // lost Atkinson, its companion and, through the 4-level Bayer then used, half its greys to black.
     constexpr size_t DITHER_BAND_MAX_BYTES = 8 * 1024;
-    int bandRows = maxBlockDstRows < 1 ? 1 : maxBlockDstRows;
-    size_t maxRowsByMem = DITHER_BAND_MAX_BYTES / (size_t)destWidth;
-    if (maxRowsByMem < 1) maxRowsByMem = 1;
-    if ((size_t)bandRows <= maxRowsByMem) {
-      ctx.ditherBand = makeUniqueNoThrow<uint8_t[]>((size_t)destWidth * (size_t)bandRows);
+    constexpr size_t DITHER_BAND_HEADROOM_BYTES = 16 * 1024;
+    const int bandRows = maxBlockDstRows < 1 ? 1 : maxBlockDstRows;
+    const size_t bandBytes = (size_t)destWidth * (size_t)bandRows;
+    if (bandBytes <= DITHER_BAND_MAX_BYTES ||
+        (heapHasBlockFor(bandBytes) && heapHasFree(bandBytes + DITHER_BAND_HEADROOM_BYTES))) {
+      ctx.ditherBand = makeUniqueNoThrow<uint8_t[]>(bandBytes);
       if (ctx.ditherBand) {
         ctx.ditherBandCapacityRows = bandRows;
         ditherBandReady = true;
       } else {
-        LOG_ERR("JPG", "OOM allocating %d-row dither band (%u bytes); falling back to Bayer dithering", bandRows,
-                (unsigned)((size_t)destWidth * (size_t)bandRows));
+        LOG_ERR("JPG", "OOM allocating %d-row dither band (%u bytes); falling back to ordered dithering", bandRows,
+                (unsigned)bandBytes);
       }
     } else {
-      LOG_DBG("JPG", "Dither band needs %d rows > %u budget rows; falling back to Bayer dithering", bandRows,
-              (unsigned)maxRowsByMem);
+      LOG_INF("JPG", "No room for a %d-row dither band (%u bytes); falling back to ordered dithering", bandRows,
+              (unsigned)bandBytes);
     }
   }
 
@@ -1919,7 +2026,7 @@ bool JpegToFramebufferConverter::decodeToFramebuffer(const std::string& imagePat
       progressiveSink.emitted = true;  // rows exist: a failure from here on is no case for the 1/8 retry
       if (ok) resumeGate.pollFromBand = static_cast<uint16_t>(progressive.bandsDone() + 1);
     } else if (ok) {
-      ok = park::readAll(checkpoint, &baseline, 1);
+      ok = park::readAll(checkpoint, &baseline, 1) && park::baselineSound(baseline, jdec);
     }
     ok = ok && checkpoint.seekSet(sizeof(park::Header)) &&
          ctx.cache.resume(config.cachePath, destWidth, destHeight, config.x, config.y, maxBlockDstRows,
@@ -1974,6 +2081,19 @@ bool JpegToFramebufferConverter::decodeToFramebuffer(const std::string& imagePat
       } else if (coarseDecode) {
         ctx.companion->cache.markCoarse();
       }
+    }
+  }
+
+  // The MCU-row strip (JpegContext::mcuRowStrip), last of the decode's buffers: only where the heap holds a block for
+  // it and MCU_ROW_STRIP_HEADROOM_BYTES besides, so a tight heap keeps the block-by-block path it always had. 2.4 KB
+  // for a 1200 px gray picture at 1/2; 16 KB for a 1024 px 4:2:0 one at 1/1.
+  if (mode == JpegMode::Baseline) {
+    constexpr size_t MCU_ROW_STRIP_HEADROOM_BYTES = 16 * 1024;
+    const int stripRows = std::max(1, (8 * static_cast<int>(jdec.msy)) >> tjpgScale);
+    const size_t stripBytes = static_cast<size_t>(ctx.scaledSrcWidth) * static_cast<size_t>(stripRows);
+    if (stripBytes > 0 && heapHasBlockFor(stripBytes) && heapHasFree(stripBytes + MCU_ROW_STRIP_HEADROOM_BYTES)) {
+      ctx.mcuRowStrip = makeUniqueNoThrow<uint8_t[]>(stripBytes);
+      if (ctx.mcuRowStrip) ctx.mcuRowStripRows = stripRows;
     }
   }
 

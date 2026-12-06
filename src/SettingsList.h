@@ -17,6 +17,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "ButtonActionCaps.h"
 #include "CrossPointSettings.h"
 #include "SdCardFontGlobals.h"
 #include "activities/settings/SettingInfo.h"
@@ -91,49 +92,21 @@ inline std::vector<StrId> uiThemeChoices() {
 // Every settings row in order, built one at a time and handed to `emit`. Nothing here holds the
 // list: see forEachSetting().
 inline void buildSettings(const RowSink& emit) {
-  // Shared button action options used by all button enum entries.
-  const std::vector<StrId> btnActionOptions = {StrId::STR_BTN_ACT_PAGE_FORWARD,
-                                               StrId::STR_BTN_ACT_PAGE_BACK,
-                                               StrId::STR_BTN_ACT_PAGE_FORWARD_10,
-                                               StrId::STR_BTN_ACT_PAGE_BACK_10,
-                                               StrId::STR_BTN_ACT_GO_HOME,
-                                               StrId::STR_BTN_ACT_SLEEP,
-                                               StrId::STR_BTN_ACT_FORCE_REFRESH,
-                                               StrId::STR_BTN_ACT_FORCE_FAST_REFRESH,
-                                               StrId::STR_BTN_ACT_OPEN_TOC,
-                                               StrId::STR_BTN_ACT_OPEN_BOOKMARKS,
-                                               StrId::STR_BTN_ACT_STAR_PAGE,
-                                               StrId::STR_BTN_ACT_FOOTNOTES,
-                                               StrId::STR_BTN_ACT_NEXT_SECTION,
-                                               StrId::STR_BTN_ACT_PREV_SECTION,
-                                               StrId::STR_BTN_ACT_EXIT_READER,
-                                               StrId::STR_BTN_ACT_READER_MENU,
-                                               StrId::STR_NONE_OPT,
-                                               StrId::STR_BTN_ACT_CYCLE_FONT_SIZE,
-                                               StrId::STR_BTN_ACT_CYCLE_ORIENTATION,
-                                               StrId::STR_BTN_ACT_QUICK_OVERRIDES,
-                                               StrId::STR_BTN_ACT_IGNORE,
-                                               StrId::STR_DICTIONARY,
-                                               StrId::STR_BTN_ACT_SYNC_PROGRESS,
-                                               StrId::STR_BACK,
-                                               StrId::STR_BTN_ACT_READER_BARS,
-                                               StrId::STR_CONFIRM,
-                                               StrId::STR_BTN_ACT_LIGHT_TOGGLE,
-                                               StrId::STR_BTN_ACT_LIGHT_BRIGHTER,
-                                               StrId::STR_BTN_ACT_LIGHT_DIMMER,
-                                               StrId::STR_BTN_ACT_LIGHT_WARMER,
-                                               StrId::STR_BTN_ACT_LIGHT_COOLER};
-
-  // Prepend the per-button default action to the shared options list.
-  assert(1 + btnActionOptions.size() == static_cast<size_t>(CrossPointSettings::BUTTON_ACTION_COUNT) &&
-         "btnActionOptions must name every BUTTON_ACTION except BTN_DEFAULT, in enum order");
-
+  const ButtonActionOptions::Caps actionCaps = ButtonActionOptions::boardCaps();
   auto makeBtnActionOptions = [&](StrId defaultAction) {
     std::vector<StrId> result;
-    result.reserve(1 + btnActionOptions.size());
+    result.reserve(ButtonActionOptions::optionCount(actionCaps));
     result.push_back(defaultAction);
-    result.insert(result.end(), btnActionOptions.begin(), btnActionOptions.end());
+    for (const ButtonActionOptions::Option& option : ButtonActionOptions::ALL) {
+      if (ButtonActionOptions::offered(option.needs, actionCaps)) result.push_back(option.label);
+    }
     return result;
+  };
+  constexpr SettingInfo::OptionValueFn actionValueOf = [](const uint8_t option) {
+    return ButtonActionOptions::actionAt(option, ButtonActionOptions::boardCaps());
+  };
+  constexpr SettingInfo::ValueOptionFn actionOptionOf = [](const uint8_t value) {
+    return ButtonActionOptions::optionOf(value, ButtonActionOptions::boardCaps());
   };
 
   // --- Display ---
@@ -324,10 +297,12 @@ inline void buildSettings(const RowSink& emit) {
            .withSubmenu(StrId::STR_BTN_BACK));
   emit(SettingInfo::Enum(StrId::STR_BTN_DOUBLE_PRESS, &CrossPointSettings::btnDoubleBack,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_IGNORE), "btnDoubleBack", StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_BACK)
            .withSelectorActivity());
   emit(SettingInfo::Enum(StrId::STR_BTN_LONG_PRESS, &CrossPointSettings::btnLongBack,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_GO_HOME), "btnLongBack", StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_BACK)
            .withSelectorActivity());
   // Confirm button: short=reader bars, double=ignore, long=ignore
@@ -336,10 +311,12 @@ inline void buildSettings(const RowSink& emit) {
            .withSubmenu(StrId::STR_BTN_CONFIRM));
   emit(SettingInfo::Enum(StrId::STR_BTN_DOUBLE_PRESS, &CrossPointSettings::btnDoubleConfirm,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_IGNORE), "btnDoubleConfirm", StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_CONFIRM)
            .withSelectorActivity());
   emit(SettingInfo::Enum(StrId::STR_BTN_LONG_PRESS, &CrossPointSettings::btnLongConfirm,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_IGNORE), "btnLongConfirm", StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_CONFIRM)
            .withSelectorActivity());
   emit(SettingInfo::Enum(StrId::STR_PAGE_TURN_BUTTONS, &CrossPointSettings::pageTurnButtons,
@@ -347,68 +324,82 @@ inline void buildSettings(const RowSink& emit) {
   // Left button: short=previous page, double=ignore, long=chapter back
   emit(SettingInfo::Enum(StrId::STR_BTN_SHORT_PRESS, &CrossPointSettings::btnShortLeft,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_PREV_PAGE), "btnShortLeft", StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_LEFT)
            .withSelectorActivity());
   emit(SettingInfo::Enum(StrId::STR_BTN_DOUBLE_PRESS, &CrossPointSettings::btnDoubleLeft,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_IGNORE), "btnDoubleLeft", StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_LEFT)
            .withSelectorActivity());
   emit(SettingInfo::Enum(StrId::STR_BTN_LONG_PRESS, &CrossPointSettings::btnLongLeft,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_CHAPTER_BACK), "btnLongLeft", StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_LEFT)
            .withSelectorActivity());
   // Right button: short=next page, double=ignore, long=chapter forward
   emit(SettingInfo::Enum(StrId::STR_BTN_SHORT_PRESS, &CrossPointSettings::btnShortRight,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_NEXT_PAGE), "btnShortRight", StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_RIGHT)
            .withSelectorActivity());
   emit(SettingInfo::Enum(StrId::STR_BTN_DOUBLE_PRESS, &CrossPointSettings::btnDoubleRight,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_IGNORE), "btnDoubleRight", StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_RIGHT)
            .withSelectorActivity());
   emit(SettingInfo::Enum(StrId::STR_BTN_LONG_PRESS, &CrossPointSettings::btnLongRight,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_CHAPTER_FORWARD), "btnLongRight",
                          StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_RIGHT)
            .withSelectorActivity());
   // Page Back button: short=previous page, double=ignore, long=chapter back
   emit(SettingInfo::Enum(StrId::STR_BTN_SHORT_PRESS, &CrossPointSettings::btnShortPageBack,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_PREV_PAGE), "btnShortPageBack",
                          StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_UP)
            .withSelectorActivity());
   emit(SettingInfo::Enum(StrId::STR_BTN_DOUBLE_PRESS, &CrossPointSettings::btnDoublePageBack,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_IGNORE), "btnDoublePageBack", StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_UP)
            .withSelectorActivity());
   emit(SettingInfo::Enum(StrId::STR_BTN_LONG_PRESS, &CrossPointSettings::btnLongPageBack,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_CHAPTER_BACK), "btnLongPageBack",
                          StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_UP)
            .withSelectorActivity());
   // Page Forward button: short=next page, double=ignore, long=chapter forward
   emit(SettingInfo::Enum(StrId::STR_BTN_SHORT_PRESS, &CrossPointSettings::btnShortPageForward,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_NEXT_PAGE), "btnShortPageForward",
                          StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_DOWN)
            .withSelectorActivity());
   emit(SettingInfo::Enum(StrId::STR_BTN_DOUBLE_PRESS, &CrossPointSettings::btnDoublePageForward,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_IGNORE), "btnDoublePageForward",
                          StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_DOWN)
            .withSelectorActivity());
   emit(SettingInfo::Enum(StrId::STR_BTN_LONG_PRESS, &CrossPointSettings::btnLongPageForward,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_CHAPTER_FORWARD), "btnLongPageForward",
                          StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_DOWN)
            .withSelectorActivity());
   // Power button: short=ignore, double=ignore, long=sleep (via hold timer, not event system)
   emit(SettingInfo::Enum(StrId::STR_BTN_SHORT_PRESS, &CrossPointSettings::btnShortPower,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_IGNORE), "btnShortPower", StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_POWER)
            .withSelectorActivity());
   emit(SettingInfo::Enum(StrId::STR_BTN_DOUBLE_PRESS, &CrossPointSettings::btnDoublePower,
                          makeBtnActionOptions(StrId::STR_BTN_DEF_IGNORE), "btnDoublePower", StrId::STR_CAT_CONTROLS)
+           .withOptionValues(actionValueOf, actionOptionOf)
            .withSubmenu(StrId::STR_BTN_POWER)
            .withSelectorActivity());
   emit(SettingInfo::Enum(StrId::STR_BTN_LONG_PRESS, &CrossPointSettings::btnLongPower, {StrId::STR_BTN_DEF_SLEEP},

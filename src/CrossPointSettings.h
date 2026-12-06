@@ -7,7 +7,12 @@
 #include <string>
 #include <vector>
 
+#include "TouchUi.h"  // CP_TOUCH_UI
 #include "components/themes/PanelMetrics.h"
+
+namespace ButtonActionOptions {
+struct Caps;
+}
 
 class CrossPointSettings {
  private:
@@ -18,6 +23,7 @@ class CrossPointSettings {
   static CrossPointSettings instance;
 
   void applyDeviceButtonDefaults();
+
 
  public:
   // Delete copy constructor and assignment
@@ -257,18 +263,20 @@ class CrossPointSettings {
   }
 
   // Stored by number, in LineSpacingStep's order (Epub/LineSpacing.h): a percentage of Normal, then FROM_BOOK, Book's
-  // style. Renumbered at LINE_SPACING_ORDER_VERSION 1; older files are converted as they load.
+  // style. Renumbered at LINE_SPACING_ORDER_VERSION 1 and 2; older files are converted as they load.
   enum LINE_COMPRESSION {
-    LINE_SPACING_90 = 0,
-    LINE_SPACING_95 = 1,
-    LINE_SPACING_100 = 2,
-    LINE_SPACING_110 = 3,
-    LINE_SPACING_120 = 4,
-    LINE_SPACING_130 = 5,
-    LINE_SPACING_145 = 6,
-    LINE_SPACING_160 = 7,
-    LINE_SPACING_175 = 8,
-    FROM_BOOK = 9,
+    LINE_SPACING_80 = 0,
+    LINE_SPACING_85 = 1,
+    LINE_SPACING_90 = 2,
+    LINE_SPACING_95 = 3,
+    LINE_SPACING_100 = 4,
+    LINE_SPACING_110 = 5,
+    LINE_SPACING_120 = 6,
+    LINE_SPACING_130 = 7,
+    LINE_SPACING_145 = 8,
+    LINE_SPACING_160 = 9,
+    LINE_SPACING_175 = 10,
+    FROM_BOOK = 11,
     LINE_COMPRESSION_COUNT
   };
   // Stored by number, in ParagraphIndent's order (Epub/ParagraphIndent.h): none, four sizes in ems, then Book's style.
@@ -336,6 +344,7 @@ class CrossPointSettings {
   // The tilt that turns pages: a twist about the text's vertical axis (right edge away or toward), or a flip about
   // its horizontal one (top edge away or toward). TiltRate::Axis in the same order.
   enum TILT_AXIS { TILT_AXIS_SIDEWAYS = 0, TILT_AXIS_FORWARD_BACK = 1, TILT_AXIS_COUNT };
+
 
   // Text darkness for AA glyph rendering (forwarded to GfxRenderer::setTextDarkness)
   enum TEXT_DARKNESS {
@@ -531,6 +540,7 @@ class CrossPointSettings {
   // The reader turns to the way the device is held (boards with an IMU).
   uint8_t autoRotate = 0;
 
+
   // Tracks button-action enum ordering and board-specific keymap defaults.
   // 1: BTN_BACK inserted before the board-gated block. Older settings keep
   //    explicit custom actions, while old built-in Confirm double/long entries
@@ -577,8 +587,8 @@ class CrossPointSettings {
   // fixed action into the defaults. BTN_IGNORE is the opposite: explicitly do
   // nothing and suppress the built-in behaviour for that press.
   //
-  // New values MUST be appended before BUTTON_ACTION_COUNT — the settings option
-  // list (SettingsList.h btnActionOptions) and persisted JSON map by numeric value.
+  // settings.json stores these by name (ButtonActionNames.h), so a new value can go anywhere, given a name there and
+  // a line in ButtonActionOptions.h (its label and what the board needs for it).
   enum BUTTON_ACTION {
     BTN_DEFAULT = 0,
     BTN_PAGE_FORWARD,
@@ -612,12 +622,19 @@ class CrossPointSettings {
     // Send a normal Confirm press to the current activity, as BTN_BACK sends Back. On a board with no
     // Back or Home key (BOOX Picco) a short press of Power carries it by default.
     BTN_CONFIRM,
+    BTN_TOGGLE_DARK_MODE,
+    BTN_AUTO_PAGE_TURN,
+    BTN_SCREENSHOT,
+    BTN_TOGGLE_TOUCH_LOCK,
     // --- Board-gated actions MUST stay at the end of this enum ---------------
     BTN_LIGHT_TOGGLE,
     BTN_LIGHT_BRIGHTER,
     BTN_LIGHT_DIMMER,
     BTN_LIGHT_WARMER,
     BTN_LIGHT_COOLER,
+    // Bluetooth Remote on or off (bleRemote), on a board with a BLE radio. Global. Switching on with no remote saved
+    // opens the Bluetooth Remote screen on its search (ActivityManager::openBleRemote).
+    BTN_TOGGLE_BLE_REMOTE,
     BUTTON_ACTION_COUNT
   };
 
@@ -708,6 +725,7 @@ class CrossPointSettings {
   void saveStartupToNvs() const;
 
   static void validateFrontButtonMapping(CrossPointSettings& settings);
+
 
   // True for an action only the reader can carry out. Such an action must NOT be
   // consumed on another screen: doing so would swallow the input and shadow that

@@ -15,6 +15,7 @@
 #include <fstream>
 #include <string>
 
+#include "../png_decoder/PngTestImage.h"
 #include "Epub.h"
 #include "Epub/blocks/ImageBlock.h"
 #include "Epub/converters/PngToFramebufferConverter.h"
@@ -195,6 +196,41 @@ TEST_F(PngHeapGateFixture, TheGateIsWhereTheDecodeStarts) {
 }
 
 // A header the gate cannot read is charged the worst case; begin() then says what is wrong with it.
+// Rows wider than the floors budget (decoder review, 2026-11-30): 1600 px RGB, two rows of 4,800 bytes. begin() takes
+// the ring first, so where the arena serves the worst case but not this picture's rows, the rows come from the heap
+// and are charged on top of the lower floor; without an arena, on top of the 2 KB each the full floor has room for. An
+// arena that holds them too changes nothing.
+TEST_F(PngHeapGateFixture, WideRowsTheArenaCannotHoldAreChargedOnTop) {
+  const std::string wide = PNG_FIXTURE_DIR "/wide_rgb_1600.png";
+  const RenderConfig c = config("wide", 480, 4);
+  constexpr size_t kRows = 2 * 4800;
+  EXPECT_EQ(kFloor + kRows - 4096, need(wide, c));
+  {
+    BuildArena arena(kArenaWorstCase + 64);
+    const image_scratch::ScopedArena scope(&arena);
+    EXPECT_EQ(kFloorWithArena + kRows, need(wide, c));
+  }
+  {
+    BuildArena arena(64 * 1024);
+    const image_scratch::ScopedArena scope(&arena);
+    EXPECT_EQ(kFloorWithArena, need(wide, c));
+  }
+}
+
+// An interlaced stream is longer than its plain twin's, by the filter bytes of the passes' extra rows, and the gate
+// charges the ring begin() will take for it: read from the header's interlace byte. 100 by 60 grey has 113 pass rows to
+// the plain image's 60.
+TEST_F(PngHeapGateFixture, AnInterlacedPngIsChargedItsLongerStream) {
+  const png_test::Image im = png_test::noise(0, 8, 100, 60, 1);
+  const std::string plain = (work / "plain.png").string();
+  const std::string interlaced = (work / "interlaced.png").string();
+  ASSERT_TRUE(png_test::writeFile(plain, png_test::build(im, false).png));
+  ASSERT_TRUE(png_test::writeFile(interlaced, png_test::build(im, true).png));
+  const RenderConfig c = config("gray", 100, 60);
+  EXPECT_LT(need(interlaced, c), kFloor) << "small enough to be charged its blocks, not the floor";
+  EXPECT_EQ(need(plain, c) + 53, need(interlaced, c));
+}
+
 TEST_F(PngHeapGateFixture, AnUnreadableHeaderIsChargedTheWorstCase) {
   const std::string broken = (work / "broken.png").string();
   {

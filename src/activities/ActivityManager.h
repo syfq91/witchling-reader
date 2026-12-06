@@ -14,6 +14,7 @@
 #include "CrossPointSettings.h"
 #include "GfxRenderer.h"
 #include "MappedInputManager.h"
+#include "SerialTestApi.h"  // SERIAL_TEST_API
 #include "activities/network/NetworkMode.h"
 
 class Activity;                       // forward declaration
@@ -104,13 +105,17 @@ class ActivityManager {
   // interface stamps what it observes on screen with it, so a popup or a highlighted row noted
   // on one screen is never reported for the next. Written on the loop task, read from any.
   std::atomic<uint32_t> activityChanges{0};
-  // Every change of currentActivity also sets the panel's polarity for it, before its onEnter() draws anything.
+  // Every change of currentActivity also sets the panel's polarity for it, before its onEnter() draws anything, and
+  // marks a refresh checkpoint unless it opens an overlay (noteRefreshCheckpoint()).
   void noteActivityChanged() {
     activityChanges.fetch_add(1, std::memory_order_relaxed);
     applyOutputPolarity();
+    noteRefreshCheckpoint();
   }
-  // The count the last frame saw. Render task, and the loop task for a screen that paints itself.
-  std::atomic<uint32_t> activityChangesRendered{0};
+  // The first frame of the screen now on top may pay an owed clean (RefreshPolicy.h), unless the screen is an overlay
+  // opening (Activity::opensAsOverlay()). Marked on the loop task before onEnter(), whose frame may be the first. The
+  // readers' pages weigh one page each instead of being weighed.
+  void noteRefreshCheckpoint();
   // The last book's fonts open behind the UI faces while the current activity draws book text (syncUiBookFonts).
   void syncBookFonts();
   // Counts render passes as they start. A popup drawn in one pass (or between two) is gone once the
@@ -138,8 +143,6 @@ class ActivityManager {
   bool hasReturnHint = false;
 
  public:
-  // render() gets this for free. A screen that paints from anywhere else calls it first.
-  void armGhostClearingRefresh();
   // Dark Mode: sets the panel's polarity for the screen on top (DarkMode::invertsOutput). Every activity change and
   // every render pass does, so a change of the setting lands on the next frame; boot does before its first paint.
   // Under RenderLock, or before anything renders: a refresh in flight is drained first.
@@ -222,6 +225,9 @@ class ActivityManager {
 
   // An activity on the stack, current or buried under a child, holds the radio.
   bool wifiActivityOnStack() const { return activityUsesWifi.load(std::memory_order_relaxed); }
+  // Loop task only: whether the current activity has one below it for finish() to go back to. False for a screen
+  // opened by replace (replaceActivity() drops the stack), whose finish() goes Home.
+  bool hasActivityBelow() const { return !stackActivities.empty(); }
 
   bool inSleepTransition() const { return sleepTransition; }
 
@@ -240,6 +246,14 @@ class ActivityManager {
   bool currentIsReaderActivity() const;
   // The activity on top reverses Left/Right (Activity::mirrorsLeftRight()).
   bool currentMirrorsLeftRight() const;
+  // The activity on top keeps every contact from the bound gestures (Activity::keepsTouchContacts()). Without the touch
+  // layer there are none: inline false, so the C3 builds lose nothing to it. cppcheck, which reads one board's build,
+  // sees only the declaration and checks both sides of main.cpp's condition (as HalCapabilities' predicates do).
+#if CP_TOUCH_UI || defined(CPPCHECK_ANALYSIS)
+  bool currentKeepsTouchContacts() const;
+#else
+  bool currentKeepsTouchContacts() const { return false; }
+#endif
   bool skipLoopDelay() const;
 
   // "activity=<name> stack=<bottom>,...,<top>" plus the current activity's own
@@ -273,7 +287,7 @@ class ActivityManager {
   // Reader-specific actions (page navigation, TOC, bookmarks, footnotes) are forwarded
   // to the reader on top, and to another screen only for what it opted into through
   // currentTakesButtonAction(); others are no-ops in other contexts.
-  void dispatchButtonAction(CrossPointSettings::BUTTON_ACTION action);
+  void dispatchButtonAction(CrossPointSettings::BUTTON_ACTION action, uint8_t pagesTurnedAhead);
 
   // Offer a manual force refresh to the activity on top. False when it leaves the refresh to the
   // caller -- see Activity::handleForcedRefresh().

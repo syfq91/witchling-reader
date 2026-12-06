@@ -1,5 +1,7 @@
 #include "JsonSettingsIO.h"
 
+#include <JsonText.h>
+
 #include <ArduinoJson.h>
 #include <BoardConfig.h>
 #include <BufferedPrint.h>
@@ -102,7 +104,31 @@ PasswordKey passwordKeyOf(const JsonDocument& doc, const char* tag) {
 
 // ---- CrossPointState ----
 
-bool JsonSettingsIO::saveState(const CrossPointState& s, const char* path) {
+namespace {
+
+// Streamed rather than serialised into a String first, to keep the heap out of it (it runs on the way to sleep).
+// ArduinoJson writes the punctuation a character at a time, so a small buffer on the stack gathers the ~900 bytes
+// into a handful of writes instead of several hundred, each taking the storage lock.
+bool writeStateFile(const JsonDocument& doc, const char* path) {
+  FsFile file;
+  if (!Storage.openFileForWrite("CPS", path, file)) {
+    return false;
+  }
+  const size_t expected = JsonText::measure(doc);
+  uint8_t streamBuffer[256];
+  BufferedPrint out(file, streamBuffer, sizeof(streamBuffer));
+  const size_t written = JsonText::write(doc, out);
+  const bool flushed = out.flushBuffer();
+  file.flush();
+  if (!file.close()) {
+    return false;
+  }
+  return flushed && written == expected;
+}
+
+}  // namespace
+
+bool JsonSettingsIO::saveState(const CrossPointState& s, const char* path, const char* copyPath) {
   JsonDocument doc;
   doc["openEpubPath"] = s.openEpubPath;
   doc["lastSleepImage"] = s.lastSleepImage;
@@ -129,24 +155,12 @@ bool JsonSettingsIO::saveState(const CrossPointState& s, const char* path) {
     return false;
   }
 
-  FsFile file;
-  if (!Storage.openFileForWrite("CPS", path, file)) {
-    return false;
+  // The copy first: while `path` is being written, the copy holds this state whole. A copy that fails is logged and
+  // `path` still written, as before there was a copy.
+  if (copyPath && !writeStateFile(doc, copyPath)) {
+    LOG_ERR("CPS", "%s not written", copyPath);
   }
-
-  // Streamed rather than serialised into a String first, to keep the heap out of it (it runs on the way to sleep).
-  // ArduinoJson writes the punctuation a character at a time, so a small buffer on the stack gathers the ~900 bytes
-  // into a handful of writes instead of several hundred, each taking the storage lock.
-  const size_t expected = measureJson(doc);
-  uint8_t streamBuffer[256];
-  BufferedPrint out(file, streamBuffer, sizeof(streamBuffer));
-  const size_t written = serializeJson(doc, out);
-  const bool flushed = out.flushBuffer();
-  file.flush();
-  if (!file.close()) {
-    return false;
-  }
-  return flushed && written == expected;
+  return writeStateFile(doc, path);
 }
 
 bool JsonSettingsIO::loadState(CrossPointState& s, const char* json) {
@@ -350,7 +364,14 @@ bool JsonSettingsIO::loadSettings(CrossPointSettings& s, const char* json, bool*
         // getEnumOptionCount(), not enumValues.size(): a row that carries enumLabels instead of
         // translated StrIds (the font-size rows) has no enumValues at all, and bounding on that
         // rejected every value including the stored one.
-        v = clamp(v, info.getEnumOptionCount(), fieldDefault);
+        //
+        // A row whose options store other values (a button action row) keeps a value only when this board offers it:
+        // a card moved from a lit board keeps no light action on an unlit one.
+        if (info.enumOptionOfValueFn) {
+          v = info.enumOptionOf(v) >= 0 ? v : fieldDefault;
+        } else {
+          v = clamp(v, info.getEnumOptionCount(), fieldDefault);
+        }
       } else if (info.type == SettingType::TOGGLE) {
         v = clamp(v, (uint8_t)2, fieldDefault);
       } else if (info.type == SettingType::VALUE) {
@@ -469,8 +490,9 @@ bool JsonSettingsIO::loadSettings(CrossPointSettings& s, const char* json, bool*
   }
 
   // The line-spacing steps were renumbered at LINE_SPACING_ORDER_VERSION 1 (90% below the old Tight, 145% to 175% above
-  // its Widest). Read from the document, as the sizes above are: the loop above bounds an old value by the new list and
-  // keeps its number, which now names another step. An old Book's Style stays Book's Style.
+  // its Widest) and 2 (80% and 85% below 90%). Read from the document, as the sizes above are: the loop above bounds an
+  // old value by the new list and keeps its number, which now names another step. An old Book's Style stays Book's
+  // Style.
   {
     const auto fileVersion = static_cast<uint8_t>(doc["lineSpacingOrderV"].as<int>());
     if (fileVersion < LINE_SPACING_ORDER_VERSION) {
@@ -734,7 +756,8 @@ RecentBooksLoad JsonSettingsIO::loadRecentBooks(std::vector<LegacyRecentBook>& o
   // Which meaning the per-book size overrides in this file carry (point sizes since version 2).
   // Absent (0) is every file written before the sizes were put in pixel order.
   const auto fontSizeOrderV = static_cast<uint8_t>(doc["fontSizeOrderV"].as<int>());
-  // And which numbering the per-book line-spacing overrides are in: absent (0) before 90% and 145% to 175% existed.
+  // And which numbering the per-book line-spacing overrides are in: absent (0) before 90% and 145% to 175% existed, 1
+  // before 80% and 85%.
   const auto lineSpacingOrderV = static_cast<uint8_t>(doc["lineSpacingOrderV"].as<int>());
 
   for (JsonObject obj : arr) {

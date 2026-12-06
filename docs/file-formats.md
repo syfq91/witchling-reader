@@ -17,6 +17,7 @@ truncates the file in place.
 |---|---|---|---|
 | `settings.json` | `JsonSettingsIO::saveSettings` | `fontSizeOrderV`: `CrossPointSettings::FONT_SIZE_ORDER_VERSION` (2); `gestureDefaultsV`: `GESTURE_DEFAULTS_VERSION` (3); `buttonActionsV`: `BUTTON_ACTIONS_VERSION` (6) | The settings. From `fontSizeOrderV` 2, `fontSize` and `txtFontSize` are point sizes; an older file is converted as it loads and saved again. From `buttonActionsV` 6 the button and gesture actions (`btnShort*`, `btnDouble*`, `btnLong*`, `gest*`) are names (`src/ButtonActionNames.h`, such as `"pageForward"`), not numbers; an older file's numbers are read in its version's numbering and saved again as names. Older firmware reads a name as the row's default |
 | `state.json` | `JsonSettingsIO::saveState` | none | The open book, the sleep image, a pending KOReader sync or bookmark jump, the pack offers declined (`hyphenationOffersDeclined`, two-letter keys back to back: a hyphenation pack's language in lower case, `de`; a CJK interface pack's UI language in upper case, `ZH`; a UI language pack's capitalised, `De`), the Library tab last left (`libraryTab`) and the views of its lists (`recentBooksView`, `addedBooksView`, `authorsView`; an old `recentBooksGridView` is read to migrate) |
+| `state-copy.json` | `JsonSettingsIO::saveState` | as `state.json` | A copy of `state.json`, written before it at every save but a wake's (those come before the book opens); read only when `state.json` is there but empty or not JSON (a save cut short) |
 | `recent-books.bin` | `RecentBooksStore` (`RecentBooksFile`) | header version 1 | The books lately opened, at most 100 (not the `recent.bin` of CrossPoint's binary settings, long gone, which a card may still carry and nothing reads): a 512 B header (`RCNT`, version, slot count, slot size), a table of 100 x 8 B entries (FNV-1a hash of the book's path, 0 when free; the sequence it was last opened in, the highest the newest) and a 1 KB slot per book (record version, metadata stamp, the lengths and bytes of path, title, author, series and cover path, CRC-32), entry i describing slot i. Written in place: a reopened book its entry, a removal its entry, a new book its slot and then its entry. A row counts when its slot's CRC holds; a path that no longer hashes to its entry puts the entry right. Grows a slot at a time |
 | `recent.json` | (older firmware) | `fontSizeOrderV` (2) | The list before `recent-books.bin`, at most 10 books, with each book's own settings before `overrides.bin`. Read once into `recent-books.bin` (its rows' settings into their books' `overrides.bin`), then deleted |
 | `wifi.json`, `opds.json`, `koreader.json` | `JsonSettingsIO::saveWifi`, `saveOpds`, `saveKOReader` | none | Credentials, obfuscated with the key of the reader that saved them, which `wifi.json` names in `lastKnownMacAddress` and the other two in `keyId`, so a card moved to another reader still decodes; `wifi.json` also keeps `arrivedFrom`, the reader it was re-keyed from when the card moved. A file without `keyId` (older firmware) gets one the first time it loads if its passwords decode to plausible text with this reader's key and `wifi.json` does not say the card came from another reader; otherwise it is left as it is, and no later save records a `keyId` until those passwords are entered again. The web file endpoints refuse them (`lib/FsHelpers/ProtectedPaths.h`) |
@@ -25,8 +26,9 @@ truncates the file in place.
 | `language.bin` | `I18n::saveSettings` | `SETTINGS_VERSION` (2) | `u8` version, then the UI language's code; version 1 (an enum index) is migrated. See [i18n.md](i18n.md) |
 | `global_bookmarks.bin` | `GlobalBookmarkIndex::save` | `FILE_VERSION` (1) | Every book's bookmarks, updated from its `bookmarks.bin` as that saves |
 | `reading-stats.bin` | `ReadingStatsStore` | `ReadingStatsSlotFile::kVersion` (1) | Reading history in fixed slots, magic `RSTB`: [design/reading-stats-slot-file.md](design/reading-stats-slot-file.md). A `reading-stats.json` from older firmware is imported once and renamed `reading-stats.json.imported` |
+| `ble-remotes.bin` | `BleRadio` (`src/BleRemoteKeyFile.h`) | `kVersion` (1) | The keys taught to each Bluetooth remote, by its address: `BRK`, version, a record count (at most 8; when full the oldest goes), then per record the address (18 bytes, NUL-padded) and per slot (`BleRemoteKeys::Slot`'s order: Page Forward, Page Back, each held, Confirm, Back) the raw code in 3 bytes little-endian and the key the SDK read. A record with nothing taught is dropped, the file with its last record. Read when a remote links; replaced whole through `FileReplace`. Another version reads as none |
 | `bootdiag.bin` | `BootDiagnostics` | `kRingVersion` (2) in `src/BootDiagRing.h` | A ring of the last 16 sleep and wake events, magic `WBD1` |
-| `sleep_frame.bin` | `saveSleepFrameBuffer` (`src/main.cpp`) | none | The framebuffer kept for Quick Resume; deleted once read |
+| `sleep_frame.bin` | `saveSleepFrameBuffer`, `saveWakePage` (`src/main.cpp`) | none | The page the wake paints while the book opens: Quick Resume's frame, or the reader page under another sleep screen, which carries one byte more, the `GfxRenderer::Orientation` it was drawn in; deleted once read |
 | `content-changed` | `HalStorage` | none | Empty marker: [below](#content-changed) |
 | `library/library.bin` | `LibraryPublish` | `library::VERSION` (3) | The Library's book index: [below](#librarybin) |
 | `fileindex/<hash>.idx` | `FileIndex` | `INDEX_VERSION` (2) | A large folder's sorted listing, magic `CPFI`; `<hash>` is FNV-1a 64 of the folder's path |
@@ -42,6 +44,11 @@ files, `opds_<hash>_disc.json`) go through `JsonFile::save()` (`lib/Serializatio
 at all. A document that ran out of memory as it was built, or a text shorter than `measureJson()` says (ArduinoJson's
 String writer stops appending, without an error, when the String cannot grow), is refused and logged, and the file on
 the card stays as it was. `state.json` is streamed to its file and checked against `measureJson()` the same way.
+It is rewritten in place, as `FileReplace` would have to create names in a `/.crosspoint` that holds a folder per
+book (each a scan of the whole folder), so a save writes `state-copy.json` first: a save cut short leaves one of the
+two whole, and a `state.json` that is there but cannot be read is loaded from the copy. A wake's saves skip the copy
+(they come before the book opens); one of them cut short loads the copy of the last sleep, which resumes into the
+book once more.
 
 ### Per book
 
@@ -66,7 +73,7 @@ Every file in it has the format given here, behind a 512-byte header, and enciph
 | `details.bin` | all | `BookDetailsCache` `VERSION` (3) | What the Library's lists show: [below](#detailsbin) |
 | `thumb_*.bmp` | all | in the name | Cover thumbnails: [below](#cover-thumbnails) |
 | `cover.bmp` | all | none | The sleep screen's cover (`cover_crop.bmp` for an EPUB's cropped one) |
-| `.cover.bmp.t<n>.rows` | all | `BRC` and a version byte (`1`) | The sleep cover's 2-bit rows as `Bitmap::readNextRow()` makes them, one file per tone mapping `<n>` (`.cover_crop.bmp.t<n>.rows` beside the cropped one): [below](#sleep-picture-row-caches-rows) |
+| `.cover.bmp.t<n>.rows`, `.cover.bmp.t0m.rows` | all | `BRC` and a version byte (`1`) | The sleep cover's 2-bit rows as `Bitmap::readNextRow()` makes them, one file per tone mapping `<n>` and one for the 1-bit filters' black-and-white rows (`.cover_crop.bmp.t<n>.rows` beside the cropped one): [below](#sleep-picture-row-caches-rows) |
 | `book.bin` | EPUB | `BOOK_CACHE_VERSION` (19) | Metadata, spine and TOC: [below](#bookbin) |
 | `fingerprint.bin`, `toc.retry` | EPUB | none | [below](#fingerprintbin-and-tocretry) |
 | `pagelist.bin` | EPUB | none | The printed-page list: [below](#pagelistbin) |
@@ -83,7 +90,7 @@ Every file in it has the format given here, behind a 512-byte header, and enciph
 | `bodysize.bin` | EPUB | `BodySize::kVersion` (1) | The size of the book's running text, for Normalize Font Size (`lib/Epub/Epub/BodySize.h`): `u8` version, `u8` body size in percent of the reader's size (0: an older firmware's measurement failed), `u8` its failed attempts. Written by the first chapter build with 8,000 characters of running text (`BodySize::kDecideChars`) while the book has none, removed when the CSS is compiled again |
 | `kosync_push.bin` | EPUB | `LastPush::kVersion` (1) | Our last KOReader push: [below](#kosync_pushbin) |
 | `koreader_docid.txt`, `koreader_syncmethod.txt` | EPUB | none | The KOReader document id, after the file size and fingerprint it was computed for, and the match method learned for the book |
-| `index.bin` | TXT, Markdown | `CACHE_VERSION`: TXT 2 (magic `TXTI`), Markdown 11 (`MKDI`) | Page offsets under the current layout. `SleepActivity` checks the TXT magic and version too |
+| `index.bin` | TXT, Markdown | `CACHE_VERSION`: TXT 2 (magic `TXTI`), Markdown 12 (`MKDI`) | Page offsets under the current layout, and for Markdown its headings after them. `SleepActivity` checks the TXT magic and version too |
 | `page_<n>.bw1`, `page_<n>.gr2` | XTC | none | Up to four pages' planes, transposed for drawing (`Xtc::kPageCacheMax`) |
 
 Builds also write scratch files that they remove when done: `spine.bin.tmp`, `toc.bin.tmp` and
@@ -100,8 +107,8 @@ CSS pass), `spines/<n>/anchors_<spine>.tmp` (a section's anchor map), `footnotes
 | `/.tmp_opds_cache.dat`, `/.tmp_opds_cover.*` | `OpdsBookBrowserActivity` | The OPDS browser's entries and the cover being shown; removed when it closes, and the cover files also when it opens (a power cut or a crash leaves them) |
 | `/sleep.bmp` | `BmpViewerActivity` | An image set as the sleep screen. A rendered one goes through `/sleep.bmp.tmp`, the old file kept as `/sleep.bmp.bak` until the swap is done |
 | `/sleep/weather.bmp` | `WeatherActivity` | The last fetched forecast as a custom sleep image, the panel's pixels in portrait as `ScreenshotUtil` writes them. Goes through `/sleep/weather.bmp.tmp` and `FileReplace` |
-| `.<image>.png.f<filter>.pxc` beside a sleep PNG | `SleepActivity` | The PNG's dithered pixels under one sleep filter: the `.pxc` layout of the book caches above, then a 12-byte stamp of the PNG it was decoded from (`SPS1`, `u32` size, `u16` FAT modify date, `u16` time; `SleepPixelCacheStamp.h`). A cache with no stamp, or with another file's, is deleted and the PNG decoded again |
-| `/sleep/.<image>.t<n>.rows`, `/.sleep/.<image>.t<n>.rows`, `/.sleep.bmp.t<n>.rows` | `SleepActivity` | A BMP sleep picture's 2-bit rows, beside it, for tone mapping `<n>` (`BitmapToneMapping`: 0 none, 1 adaptive, 2 equalize): [below](#sleep-picture-row-caches-rows). Removed when the picture is gone from `/sleep` or `/.sleep` |
+| `.<image>.png.f<filter>.pxc` beside a sleep PNG | `SleepActivity` | The PNG's dithered pixels under one sleep filter: the `.pxc` layout of the book caches above, then a 12-byte stamp of the PNG it was decoded from (`SPS3`, `u32` size, `u16` FAT modify date, `u16` time; `SleepPixelCacheStamp.h`). A cache with no stamp, with another file's, or with an earlier version's is deleted and the PNG decoded again |
+| `/sleep/.<image>.t<n>.rows`, `/.sleep/.<image>.t<n>.rows`, `/.sleep.bmp.t<n>.rows` | `SleepActivity` | A BMP sleep picture's 2-bit rows, beside it, for tone mapping `<n>` (`BitmapToneMapping`: 0 none, 1 adaptive, 2 equalize), and `t0m` for the 1-bit filters' black-and-white rows: [below](#sleep-picture-row-caches-rows). Removed when the picture is gone from `/sleep` or `/.sleep` |
 | `/crash_report.txt` | `HalSystem::checkPanic` | The last panic, written at the first boot after it: the firmware version, the panic reason, the last log lines and the stack. A watchdog reset writes one only when the panic handler ran first (`PanicReboot::isFromPanic()`). The Library's Books tab and All Files list it; New and Authors, Recent books and the next-book suggestion leave it out (`FirmwareFiles`) |
 | `/screenshots/*.bmp` | `ScreenshotUtil` | Screenshots, 1-bit, upright in the orientation the reader was held in |
 | `<dictionary>.qidx`, `.sidx` | `Dictionary` | Lookup indexes beside a dictionary's `.idx` and `.syn`, `SIDECAR_VERSION` (2): [dictionary.md](dictionary.md) |
@@ -362,7 +369,7 @@ Selection rules (see `docs/epub-toc-navigation.md`):
 
 Two small files beside `book.bin` (`lib/Epub/Epub.cpp`).
 
-- `fingerprint.bin`: `u32` magic `XFP1`, then the `u64` ZIP content fingerprint the cache was built from. The cache directory is named after the book's path, so a different book copied over the same name shows up as a fingerprint mismatch, and the whole cache directory is removed. A cache without the file adopts the current fingerprint.
+- `fingerprint.bin`: `u32` magic `XFP2`, then the `u64` ZIP content fingerprint the cache was built from (a walk of the whole central directory), then the archive's facts: `u32` file size, `u32` central-directory offset, `u32` central-directory size, `u16` entry count (the last three from the EOCD record), `u32` FAT modify stamp (`date << 16 | time`, 0 when unreadable), and a `u8` of flags (bit 0: `META-INF/encryption.xml` present). The cache directory is named after the book's path, so a different book copied over the same name shows up as a fingerprint mismatch, and the whole cache directory is removed. An open whose archive matches all five facts takes the recorded fingerprint and flag without the walk; any difference sends it to the walk, and a walk that finds the same content writes the new facts. The stamp catches an edit that leaves every size as it was, for a book copied from a computer; files the firmware wrote while the clock was unsynced all carry 1980-01-01. A cache without the file adopts the current fingerprint. Before 2026-12 the file was `XFP1` and the fingerprint alone: such a record is walked once and rewritten as `XFP2`, and firmware that knows only `XFP1` takes an `XFP2` record for none and writes `XFP1` over it.
 - `toc.retry`: one byte, the number of index builds that ended without the TOC the book declares (its nav or NCX did not parse, e.g. for want of heap). Written before `book.bin`. While it holds 1 or 2, the reader's open rebuilds the cache instead of reusing `book.bin`, counting the retry before it starts; at 3 (`MAX_TOC_LOSSES`) it stops trying. A build that gets the TOC removes the file, and a retry that recovers it also drops the section caches and `pages.bin`, whose pages were laid out without the TOC's anchors.
 
 ## `css_rules.cache`, `css_bg.bin` and `css_fonts.bin`
@@ -453,7 +460,7 @@ u32 visibleOffset       where the page starts in the chapter's text (VisibleText
 
 Everything after `percent` is optional. The reader writes the first 7 bytes as pages turn, and the paragraph and the status-bar tail when it closes the book (`EpubReaderActivity::onExit`); the tail is for the sleep screen, which cannot lay the book out to count pages itself. `EpubProgressRecord::decode` accepts 4, 6, 7, 9 and 14 or more bytes: a 5-byte file is a torn write and is rejected, and a record torn inside the tail keeps what came before it. The progress badge in book lists reads only the percent byte (`BookProgressPresentation`).
 
-**XTC**: `u32 page`, `u8 percent`. **TXT and Markdown**: `u16 page`, `u32` byte offset of the page, `u8 percent`. The TXT and Markdown readers take only the page, so the shorter files of older firmware, and the 6-byte one a bookmark jump writes, still read.
+**XTC**: `u32 page`, `u8 percent`. **TXT and Markdown**: `u16 page`, `u32` byte offset of the page, `u8 percent`. The reader reopens at the 7-byte record's offset, which lands on the same text after a font, margin or orientation change; when the offset is at or past the end of the file, or the record is shorter (older firmware, the 6-byte one a bookmark jump writes), the page gives the position.
 
 ## `linkstack.bin`
 
@@ -802,7 +809,7 @@ do not use one.
 | Offset | Size | Contents |
 |---|---|---|
 | 0 | 4 | `BRC` and the layout's version (`1`) |
-| 4 | 4 | `u32` rendition fingerprint, `Bitmap::renditionFingerprint()`: CRC-32 over `RENDITION_VERSION`; the BMP's first cluster, size and modification time; whether a ditherer works; what the tone curve, `adjustPixel()` and the undithered quantiser make of each luminance; the panel's gray-4 table; the BMP's headers and palette and one 512-byte sector from each 32nd of its pixels |
+| 4 | 4 | `u32` rendition fingerprint, `Bitmap::renditionFingerprint()`: CRC-32 over `RENDITION_VERSION`; the BMP's first cluster, size and modification time; which ditherer works, and for the 1-bit filters' rows that they take two levels; what the tone curve, `adjustPixel()` and the undithered quantiser make of each luminance; the panel's gray-4 table; the BMP's headers and palette and one 512-byte sector from each 32nd of its pixels |
 | 8 | 6 | `u16` width, height and bytes per row (`(width + 3) / 4`) |
 | 14 | 2 | 0 |
 | 16 | height x bytes per row | the rows in file order (bottom-up for an ordinary BMP), 2 bits a pixel, MSB first |
@@ -810,6 +817,6 @@ do not use one.
 A file whose header or size does not match is removed and recorded again. A recording goes to `<name>.part` and is
 renamed when every row is in it; a pass that stopped early (rows past the screen's edge) has the rest decoded first,
 and a read error while recording drops it. Bump `RENDITION_VERSION` in `Bitmap.cpp` when a ditherer makes other rows
-of the same inputs. The file is named after the tone mapping, the one input the sleep filter changes in the rows, so
-the plain and the 1-bit filters share one. `collectSleepImages()` removes the caches in `/sleep` and `/.sleep` whose
+of the same inputs. The file is named after what the sleep filter changes in the rows, the tone mapping and the levels
+(`.t<n>.rows`, `.t0m.rows`), so the two 1-bit filters share one. `collectSleepImages()` removes the caches in `/sleep` and `/.sleep` whose
 picture is gone; a book's cover caches go with its cache folder.

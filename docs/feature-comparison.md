@@ -15,6 +15,10 @@ sees and does on the device.
 > column was not checked again.
 > **Updated 2026-11-16** with [speed and memory measured on the X3, the X4, the X4 Pro and the BOOX
 > Picco](#measured-speed-and-memory) (Witch Reader 2.53).
+> **Updated 2026-11-28** for Bluetooth page-turn remotes on the S3 boards (Witch Reader development builds; the
+> release builds follow after a soak), checked against crosspoint-reader develop `dd86a5ec1`.
+> **Updated 2026-11-29** for keys taught to a Bluetooth remote and Bluetooth remotes on the X3 and X4 (Witch Reader
+> development builds), checked against crosspoint-reader develop `22ac5b74e`.
 
 ## At a glance
 
@@ -33,7 +37,8 @@ X3, the X4 and the X4 Pro and as fast on the BOOX Picco, and on all four shows t
 out before sooner; CrossPoint reopens chapters a little sooner on the X4 and the Picco, and after such an open its
 screen settles sooner on the X3, the X4 and the Picco ([measured](#measured-speed-and-memory)).
 
-**CrossPoint is ahead on** highlights and clippings, Bluetooth page-turn remotes, library
+**CrossPoint is ahead on** highlights and clippings, Bluetooth page-turn remotes (in Witch Reader's release builds),
+library
 loans (LCP) and OPDS 2 catalogs, plugins on the device, indexed title and author search, word and
 character spacing, file rename and multi-delete on the device, 34 interface languages. It runs on five
 boards Witch Reader does not support: the Xteink X4 Classic, Seeed reTerminal Sticky, M5Stack PaperMono,
@@ -61,7 +66,7 @@ Each section ends with a "Both have" line for features the two firmwares share.
 | Images inside a line of text | ✅ icons and symbols up to twice the line height, CSS `vertical-align` | ❌ placed as blocks |
 | CSS `white-space` | ✅ all six values: kept spaces, tabs and line breaks, `nowrap`, `pre-line` | ⚠️ `pre`, `pre-wrap` and `break-spaces` keep spaces; `nowrap` and `pre-line` ignored |
 | CSS `initial-letter` | ✅ 2 to 6 lines, raised or sunk | ⚠️ 2 to 6 lines, no raise or sink |
-| Line spacing | ✅ 90–175 % in 9 steps, or the book's `line-height` | ✅ 100–175 % in 7 steps |
+| Line spacing | ✅ 80–175 % in 11 steps, or the book's `line-height` | ✅ 100–175 % in 7 steps |
 | Word spacing | ❌ | ✅ 50–200 % of a space |
 | Character spacing | ❌ | ✅ −2 to +2 px |
 | Paragraph indent | ✅ None, 0.5 to 2 em, or the book's own | ✅ 0 to 5 spaces |
@@ -151,7 +156,10 @@ and TXT books, a configurable status bar, a Quick Resume sleep screen.
 | --- | :---: | :---: |
 | Button actions | ✅ short, double and long press on every button, from one list of actions | ⚠️ front-button remap, a few long-press and Power choices |
 | Touch on the reading page | ✅ every zone and gesture assignable; pinch, rotate, corner holds | ✅ tap or swipe page turns, tap links, hold to select text |
-| Bluetooth page-turn remotes | ❌ | ✅ on the X3/X4 only inside a book |
+| Bluetooth page-turn remotes | ⚠️ development builds for now; on the X3/X4 in a book and on its settings screen | ✅ on the X3/X4 only inside a book |
+| Bluetooth: what a remote's keys do | ✅ they press Page Forward and Page Back, so button actions, holds and reading statistics apply; a key swap for a remote that turns the wrong way; keys taught per remote press Page Forward or Back (short or long), Confirm or Back | ⚠️ their own path: up to 8 learned buttons per remote (pages, chapters, menu, clipping); its turns are not in the reading statistics (#4348) |
+| Bluetooth: switching it on | ✅ Settings, or any button or gesture bound to Toggle Bluetooth Remote (which opens the pairing search when no remote is paired) | ✅ Settings, the reader menu, the quick-settings panel |
+| Bluetooth: reconnecting | ✅ whichever paired remote wakes first | ⚠️ only the one chosen remote |
 | Night mode (white on black) | ✅ Dark Mode, in the reader and every menu; on a schedule, from the light panel or the Picco's slide switch on the boards with a reading light | ✅ |
 | Clock on boards without a clock chip (X4) | ✅ software clock | ❌ boards with a clock chip only |
 | Time zone | ✅ list of 86, or detected from the IP address | ⚠️ list with automatic daylight saving, no detection |
@@ -236,7 +244,7 @@ Transfer over the serial cable.
 | USB Transfer over the serial cable | ✅ | ❌ USB Drive instead | ❌ | ❌ |
 | Clock | ⚠️ X3 chip; X4 software clock, uses more battery | ✅ chip on all three | ⚠️ X3 only | ✅ boards with a clock chip |
 | KOReader sync in the background | ⚠️ on closing a book only | ✅ also on wake, sleep, while reading | ❌ manual | ❌ manual |
-| Bluetooth page-turn remotes | ❌ | ❌ | ⚠️ in a book only, paused while a chapter indexes | ✅ |
+| Bluetooth page-turn remotes | ⚠️ development builds for now; in a book and on its settings screen, away for about 10 s when a chapter is laid out or a book reopened, text without anti-aliasing while on | ⚠️ development builds for now; linked through background KOReader syncs, off on Wi-Fi screens | ⚠️ in a book only, paused while a chapter indexes | ✅ |
 | Highlights and clippings | ❌ | ❌ | ⚠️ 256 per book | ✅ 1,024 per book |
 | Cover Grid home theme | ✅ cover themes on both | ✅ | ❌ needs PSRAM | ✅ |
 | Font area in flash | ⚠️ 3.0 MB (384 KB hold hyphenation) | ✅ 3.4 MB | — | — |
@@ -342,8 +350,9 @@ AA is each firmware's default on the board: two passes on the X3 for both; on th
 passes (one pass is a setting) and CrossPoint always uses one pass. On the X4 Pro Witch Reader opens a chapter without
 a cache faster in every mode, and turns AA pages faster; without AA the two turn pages alike. Without AA CrossPoint
 reopened a chapter slightly faster (2.6 s against 2.8 s, measured before the last of 2.53's changes to opening a
-book). Witch Reader's default binds "skip 10 pages" to a double press of the page keys, which makes every single
-press wait out the double-press window (about 0.33 s on the X3); it was set to Ignore for these runs.
+book). Witch Reader's default binds "skip 10 pages" to a double press of the page keys, which then made every single
+press wait out the double-press window (about 0.33 s on the X3); it was set to Ignore for these runs. A single press
+no longer waits for that double (`ButtonEventManager::shortGoesAheadOfDouble()`).
 
 **BOOX Picco**
 

@@ -63,11 +63,14 @@ class DictionaryDefinitionActivity final : public Activity {
   void loop() override;
   void render(RenderLock&&) override;
   bool takesButtonAction(CrossPointSettings::BUTTON_ACTION action, MappedInputManager::Button button) const override;
-  void onButtonAction(CrossPointSettings::BUTTON_ACTION action) override;
+  void onButtonAction(CrossPointSettings::BUTTON_ACTION action, uint8_t pagesTurnedAhead) override;
 
  private:
   void nextPage();
   void previousPage();
+  // Pages on a press (and while held) of `button`, the way it is set to turn the book's pages, else on (`pointsOn`) or
+  // back by where it points.
+  void pageWith(MappedInputManager::Button button, bool pointsOn);
 
   // One wrapped display line: a byte span of `definition`. Wrapping keeps lines
   // under the screen width, so uint16_t length is ample.

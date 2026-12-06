@@ -31,9 +31,10 @@ task gets the CPU during the ~0.5 s refresh — that window is when background w
 **Loop-task reads of render-owned state.** `section`, and the metadata cache inside `epub`, belong
 to whichever task holds the lock; the render task replaces `section` under it. Loop-task code
 therefore reads them only with the lock held. The background steps (`runDeferredGrayscalePass()`,
-`stepCurrentSectionBuild()`, `stepBackgroundSectionBuild()`) skip the tick while
-`RenderLock::peek()` reports the mutex held, then take it blocking. Code that must never wait uses
-`RenderLock(RenderLock::Mode::Try)` and checks `ownsLock()`. A Try answers "is the mutex free", not
+`stepBackgroundSectionBuild()`) skip the tick while `RenderLock::peek()` reports the mutex held, then
+take it blocking. The build slices of C and of the line readers' index start through
+`ReaderBuildSlice::run`, which tries the lock after the peek and skips the tick when a pass took it in
+between. Code that must never wait uses `RenderLock(RenderLock::Mode::Try)` and checks `ownsLock()`. A Try answers "is the mutex free", not
 "is a pass in flight": it can succeed during the waveform window above.
 
 - `skipLoopDelay()` / `preventAutoSleep()`, polled by `main.cpp` every loop, read the build state
@@ -56,6 +57,26 @@ therefore reads them only with the lock held. The background steps (`runDeferred
 
 A and B are *look-ahead* for a section that's already on screen. C is for the section you just
 navigated to and have nothing to read yet — so it has the highest priority.
+
+## TXT and Markdown index
+
+The line readers (`LineReaderActivity`) have no lanes, but their page index builds as C does, through the same gate
+(`ReaderBuildSlice::run`):
+- On the loop task, in `BG_BUILD_BUDGET_MS` slices (`LineIndexBuild::step`, the budget checked between pages), each
+  under `RenderLock(RenderLock::Mode::Try)` and `HalPowerManager::Lock`. `serviceIndexBuild()` runs one per loop pass
+  that took no input; a pass that finds the lock held, or a refresh holding the card's bus
+  (`BuildDuringRefresh::sliceWaits`), leaves it to the next.
+- C's `InputFirst` rules: while the reader waits on the build (its position, or a forward turn from the last page laid
+  out, which waits one slice) a slice goes on through a press; once the page is up, a press holds the slices.
+  `skipLoopDelay()` and `preventAutoSleep()` hold while it builds.
+- The first slice runs in `onEnter()`, and where the orientation changes, so a first open draws page 1 with no popup.
+  The "Indexing" popup shows only while the reader's position lies beyond the pages laid out (a saved position after
+  a layout change, a starred page further on), and ships blocking. While it builds, the status bar's total is an
+  estimate with a leading "~".
+- The cache is written once, when the build completes. Leaving the book drops the build; a page that cannot be laid
+  out (a read error, a failed allocation) ends it, keeps the pages for the session and writes no cache. That index is
+  not the book's: its total stays an estimate, a forward turn on its last page stays there (no finished-book flow),
+  and no progress record says 100 %.
 
 ## Priority — `serviceBackgroundWork()`
 
@@ -354,9 +375,9 @@ gap B doesn't cover. The render task **only draws**; the build runs on the loop 
   PSRAM arena. The SectionBuilding pass's popup (a resident build's, a turn ahead of the build, a percent target)
   ships async where the loop task's slice can run through it (the S3s with the card on SDMMC, the X4 waiting off the
   bus) and is waited for as a build page is (`waitForBuildRefreshUnlocked`). The first open indexes through its popup
-  on every board, a TXT or Markdown index through its own. Blocking still: Dark Mode, the T5S3's chapter and TXT
-  popups (card traffic beside its waveform not tried for a build), the X3's SectionBuilding popup (its slice waits
-  for a pending refresh), `compileSectionCache()`'s (the blocking fallback build). The first page of a chapter still
+  on every board. Blocking still: Dark Mode, the T5S3's chapter popup (card traffic beside its waveform not tried
+  for a build), the X3's SectionBuilding popup (its slice waits for a pending refresh), `compileSectionCache()`'s
+  (the blocking fallback build). The first page of a chapter still
   goes out after the popup's waveform: one refresh at a time. What the overlap buys is the build's head start.
 
   | n=3, medians, s from the action, before / after | First open: work starts | Page | Chapter laid out |

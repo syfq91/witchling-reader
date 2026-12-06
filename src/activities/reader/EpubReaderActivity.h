@@ -29,7 +29,10 @@
 #include "EpubProgressRecord.h"
 #include "EpubReaderMenuActivity.h"
 #include "ImageMemoryLadder.h"
+#include "InputFirst.h"
 #include "LaneBeforeBuild.h"
+#include "LookAheadPause.h"
+#include "OpenBookkeeping.h"
 #include "ReaderUtils.h"
 #include "activities/Activity.h"
 
@@ -566,6 +569,8 @@ class EpubReaderActivity final : public Activity {
     int pageCount = 0;
   };
   PendingProgressSave pendingProgressSave;
+  // state.json's last book and the recent books, owed from onEnter() until the first page is up.
+  OpenBookkeeping openBookkeeping_;
   bool skipNextButtonCheck = false;  // Skip button processing for one frame after subactivity exit
   bool finishedBookActivityStarted_ = false;
   // Armed by renderFinishedBookPass() (render task), consumed by loop() (loop task). The launch
@@ -857,8 +862,13 @@ class EpubReaderActivity final : public Activity {
   // highest reader-build priority (ahead of A and B). On a newly built target page or on
   // completion it posts a requestUpdate() so the render task draws it; on completion it resolves
   // the nav target and transitions back to READING; on a failed/degraded build it latches a
-  // blocking-rebuild fallback. Serialises against the render task via RenderLock.
-  void stepCurrentSectionBuild();
+  // blocking-rebuild fallback. The slice starts through ReaderBuildSlice::run, which tries the
+  // render lock and skips the tick when it is held. `work` and `press` are serviceBackgroundWork's.
+  std::atomic<bool> buildPageWaitOffBus_{false};
+  InputFirst::Press pressInFlight() const;
+  void stepCurrentSectionBuild(InputFirst::Work work, const InputFirst::Press& press);
+  // The slice itself, with the render lock and HalPowerManager::Lock held (ReaderBuildSlice::run).
+  void runCurrentSectionSlice();
   // How the current section's (re)build should run. Resident/Released are both incremental
   // Background-C builds (responsive, build-while-you-read); they differ only in whether the
   // secondary buffer stays in RAM or is freed for headroom on a tight heap. Blocking is the old
@@ -1112,6 +1122,7 @@ class EpubReaderActivity final : public Activity {
   // Where the reader is, onto the link Back stack, as a followed link saves it. False with no section to save.
   bool pushLinkOrigin();
 
+
   // The book*Override members from `overrides`, the reverse of bookOverrides().
   void setBookOverrides(const BookReaderOverrides& overrides);
   // After a change of the book's own settings or the global ones: opens the book again where its Publisher Fonts now
@@ -1170,8 +1181,9 @@ class EpubReaderActivity final : public Activity {
   void pageTurn(bool isForwardTurn);
   // Jump `count` pages (the 10-page double-click action): steps the page state under one lock
   // and makes pageTurn()'s hand-off -- drops the old page's deferred AA and pre-render -- before
-  // requesting the render. Stops early at a chapter boundary.
-  void jumpPages(bool isForwardTurn, int count);
+  // requesting the render. Stops early at a chapter boundary. `afterTurn`: the rest of a ten-page
+  // jump whose first page the same press already turned (Activity::onButtonAction's pagesTurnedAhead).
+  void jumpPages(bool isForwardTurn, int count, bool afterTurn);
 #if ENABLE_BENCHMARKS
   void runRenderBenchmark();
   std::string buildRenderBenchmarkReport(const LastRenderStats& startSnapshot, const BenchmarkAggregate& aggregate,
@@ -1261,13 +1273,15 @@ class EpubReaderActivity final : public Activity {
   // section loaded " chapter=<toc title> chapter_page=<n>/<total>[~] percent=<book %>" (1-based;
   // 0/0 while no section is loaded; ~ = the total is an estimate).
   void appendDebugState(std::string& out) const override;
-#if SERIAL_TEST_API
+#if CP_SCREEN_WORK_QUERY
   bool hasPendingScreenWork() override;
+#endif
+#if SERIAL_TEST_API
   bool hasPendingBackgroundWork() override;
   const char* sendPageOnScreen() override;
 #endif
   bool shouldSkipPeriodicUpdate() const override;
-  void onButtonAction(CrossPointSettings::BUTTON_ACTION action) override;
+  void onButtonAction(CrossPointSettings::BUTTON_ACTION action, uint8_t pagesTurnedAhead) override;
   bool handleForcedRefresh(HalDisplay::RefreshMode mode) override;
 
   // Renders the last saved page to the frame buffer without flushing to display.

@@ -10,21 +10,28 @@
 //   2. Grayscale clamp: with JD_FASTDECODE>=1 the IDCT writes unclamped int16_t.
 //      The grayscale output path must BYTECLIP it, or IDCT overshoot near sharp
 //      edges wraps mod 256 -> black speckle in white areas.
+//   3. One-component MCU: a grayscale frame's scan is non-interleaved, one block
+//      an MCU whatever sampling factor the frame declares. TJpgDec took a
+//      declared 2x2 as its MCU and read past the data or misplaced the blocks.
 //
 // Fixtures live in fixtures/ and are reproducible via fixtures/generate_fixtures.py.
 
 #include <gtest/gtest.h>
 #include <tjpgd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "BitmapHelpers.h"
 #include "BuildArena.h"
 #include "HalStorage.h"  // FsFile (stdio-backed shim)
+#include "JpegSegments.h"
 #include "JpegToBmpConverter.h"
 #include "Print.h"
 #include "ProgressiveJpeg.h"
@@ -241,6 +248,340 @@ TEST(JpegDecoder, GrayscaleOutputIsClamped) {
   // IDCT rounding differs from Pillow by <=1; the unclamped wrap bug gave 255.
   EXPECT_LE(maxDiff, 8) << "grayscale output not clamped (IDCT overshoot wrapped mod 256)";
   EXPECT_LE(meanDiff, 3.0);
+}
+
+// ---------------------------------------------------------------------------
+// Bug 3: each *_h<H>v<V>.jpg is its plain twin with only the frame header's sampling byte changed
+// (fixtures/generate_fixtures.py), so it must decode to the twin's pixels at every scale. Taken as a
+// 2x2 MCU, thin_lines' 75 x 4 blocks ran out before the 38 x 2 MCUs did (JDR_FMT1; a book's chapter
+// divider drew as an empty frame), and busy_gray's 8 x 6 blocks filled their MCUs out of place. A
+// 1x2 factor (ImageMagick's gray -sampling-factor 1x2) was refused outright (JDR_FMT3).
+// ---------------------------------------------------------------------------
+TEST(JpegDecoder, OneComponentFrameDecodesOneBlockPerMcu) {
+  struct Pair {
+    const char* plain;
+    const char* declared;
+  };
+  for (const Pair pair : {Pair{"thin_lines_gray", "thin_lines_gray_h2v2"}, Pair{"busy_gray", "busy_gray_h2v2"},
+                          Pair{"thin_lines_gray", "thin_lines_gray_h1v2"}}) {
+    for (uint8_t scale = 0; scale <= 3; scale++) {
+      SCOPED_TRACE(std::string(pair.declared) + " at 1/" + std::to_string(1 << scale));
+      const DecodeResult twin = decodeGray(fixture((std::string(pair.plain) + ".jpg").c_str()), scale);
+      const DecodeResult declared = decodeGray(fixture((std::string(pair.declared) + ".jpg").c_str()), scale);
+      ASSERT_EQ(twin.jr, JDR_OK);
+      EXPECT_EQ(declared.jr, JDR_OK);
+      EXPECT_EQ(declared.outRight, twin.outRight);
+      EXPECT_EQ(declared.outBottom, twin.outBottom);
+      EXPECT_TRUE(declared.gray == twin.gray) << "blocks out of place";
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The Huffman tables a scan selects (decoder review, 2026-11-30): each relabelled fixture is its
+// plain twin with the DHT table ids remapped and the scan's selectors to match (fixtures/
+// generate_fixtures.py), so it must decode to the twin's pixels. TJpgDec took table 0 for the first
+// component and table 1 for the others, whatever the scan said: the gray file on table 1 failed
+// (JDR_FMT1), and the swapped colour file read its luma with the chroma tables.
+// ---------------------------------------------------------------------------
+TEST(JpegDecoder, DecodesWithTheHuffmanTablesTheScanSelects) {
+  struct Pair {
+    const char* plain;
+    const char* relabelled;
+  };
+  for (const Pair pair : {Pair{"thin_lines_gray.jpg", "thin_lines_gray_tbl1.jpg"},
+                          Pair{"contrast_420.jpg", "contrast_420_tbl_swapped.jpg"}}) {
+    for (uint8_t scale = 0; scale <= 3; scale++) {
+      SCOPED_TRACE(std::string(pair.relabelled) + " at 1/" + std::to_string(1 << scale));
+      const DecodeResult twin = decodeGray(fixture(pair.plain), scale);
+      const DecodeResult relabelled = decodeGray(fixture(pair.relabelled), scale);
+      ASSERT_EQ(twin.jr, JDR_OK);
+      EXPECT_EQ(relabelled.jr, JDR_OK);
+      EXPECT_TRUE(relabelled.gray == twin.gray) << "decoded with the wrong tables";
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// At 1/2 TJpgDec computes each block's 2x2 means straight from its coefficients (block_idct_half)
+// instead of averaging the full decode. They must be the full decode's means (truncated, as the
+// averaging was) up to one level of rounding, except in a block where the full decode left 0..255:
+// it clips each pixel before the mean, the half-scale IDCT only the means. Measured on these
+// fixtures: 68-93 % identical, 90-100 % within one level.
+// ---------------------------------------------------------------------------
+TEST(JpegDecoder, HalfScaleIsTheMeanOfTheFullDecode) {
+  for (const char* name :
+       {"busy_gray.jpg", "busy_444_base.jpg", "busy_422_base.jpg", "prog_full_420_base.jpg", "odd_420.jpg",
+        "ramp_420_480.jpg", "thin_lines_gray.jpg", "thin_hlines_gray.jpg", "contrast_420.jpg"}) {
+    SCOPED_TRACE(name);
+    const DecodeResult full = decodeGray(fixture(name), 0);
+    const DecodeResult half = decodeGray(fixture(name), 1);
+    ASSERT_EQ(full.jr, JDR_OK);
+    ASSERT_EQ(half.jr, JDR_OK);
+    const int fullW = full.width;
+    const int halfW = full.width >> 1;
+    const int halfH = full.height >> 1;
+    ASSERT_EQ(half.gray.size(), static_cast<size_t>(halfW) * halfH);
+    const auto px = [&](const int x, const int y) { return static_cast<int>(full.gray[y * fullW + x]); };
+    const auto blockClipped = [&](const int bx, const int by) {
+      for (int y = by * 8; y < std::min(by * 8 + 8, full.height); y++) {
+        for (int x = bx * 8; x < std::min(bx * 8 + 8, full.width); x++) {
+          if (px(x, y) == 0 || px(x, y) == 255) return true;
+        }
+      }
+      return false;
+    };
+
+    int identical = 0;
+    int withinOne = 0;
+    int unexplained = 0;
+    std::string first;
+    for (int y = 0; y < halfH; y++) {
+      for (int x = 0; x < halfW; x++) {
+        const int mean =
+            (px(2 * x, 2 * y) + px(2 * x + 1, 2 * y) + px(2 * x, 2 * y + 1) + px(2 * x + 1, 2 * y + 1)) >> 2;
+        const int diff = std::abs(static_cast<int>(half.gray[y * halfW + x]) - mean);
+        identical += diff == 0;
+        withinOne += diff <= 1;
+        if (diff > 1 && !blockClipped(x / 4, y / 4) && unexplained++ == 0) {
+          first = std::to_string(x) + "," + std::to_string(y) + " is off by " + std::to_string(diff);
+        }
+      }
+    }
+    const int pixels = halfW * halfH;
+    EXPECT_EQ(unexplained, 0) << "pixels off by more than rounding in a block that did not clip, first " << first;
+    EXPECT_GE(withinOne * 100, 85 * pixels);
+    EXPECT_GE(identical * 100, 60 * pixels) << "rounded away from the averaging";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SOI opens a JPEG (image decoder review 2026-11-30, S6). TJpgDec searched for it a byte at a time to
+// the end of the input, so the cover path read a large file that is no JPEG to its end, one input call
+// per byte. jd_prepare() now refuses anything else after two bytes: also a JPEG behind junk, which
+// libjpeg and the firmware's other JPEG paths refuse as well.
+// ---------------------------------------------------------------------------
+TEST(JpegDecoder, PrepareRefusesAStreamThatDoesNotOpenWithSoi) {
+  struct Input {
+    std::vector<uint8_t> bytes;
+    size_t pos = 0;
+    int calls = 0;
+  };
+  const auto prepare = [](Input& in) {
+    std::vector<uint8_t> pool(32 * 1024);
+    JDEC jdec;
+    return jd_prepare(
+        &jdec,
+        [](JDEC* jd, uint8_t* buf, const size_t n) -> size_t {
+          auto& in = *static_cast<Input*>(jd->device);
+          ++in.calls;
+          const size_t take = std::min(n, in.bytes.size() - in.pos);
+          if (buf) memcpy(buf, in.bytes.data() + in.pos, take);
+          in.pos += take;
+          return take;
+        },
+        pool.data(), pool.size(), &in);
+  };
+  std::vector<uint8_t> jpeg;
+  {
+    FILE* fp = fopen(fixture("busy_gray.jpg").c_str(), "rb");
+    ASSERT_NE(fp, nullptr);
+    for (int c; (c = fgetc(fp)) != EOF;) jpeg.push_back(static_cast<uint8_t>(c));
+    fclose(fp);
+  }
+
+  Input valid{jpeg};
+  EXPECT_EQ(prepare(valid), JDR_OK);
+
+  Input noJpeg{std::vector<uint8_t>(1 << 20, 0x5A)};
+  EXPECT_EQ(prepare(noJpeg), JDR_FMT1);
+  EXPECT_EQ(noJpeg.pos, 2u) << "read past the first two bytes";
+  EXPECT_EQ(noJpeg.calls, 1);
+
+  Input behindJunk{std::vector<uint8_t>(16 + jpeg.size(), 0x00)};
+  std::copy(jpeg.begin(), jpeg.end(), behindJunk.bytes.begin() + 16);
+  EXPECT_EQ(prepare(behindJunk), JDR_FMT1);
+
+  Input oneByte{{0xFF}};
+  EXPECT_EQ(prepare(oneByte), JDR_INP);
+}
+
+// ---------------------------------------------------------------------------
+// A table defined again before the scan takes the place of the first (T.81 B.2.4.1; image decoder
+// review 2026-11-30, C8). TJpgDec took new blocks from its fixed pool for every definition, so a
+// file repeating its tables ran the firmware's 12 KB pool out: JDR_MEM1, on every visit.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct BytesDecode {
+  JRESULT jr = JDR_OK;
+  size_t poolLeft = 0;  // what jd_prepare left of the pool
+  std::vector<uint8_t> gray;
+};
+
+// Decoded from memory with the firmware's pool (TJPG_WORK_POOL_SIZE), or another.
+BytesDecode decodeBytes(const std::vector<uint8_t>& jpg, const size_t poolBytes = 12 * 1024) {
+  struct MemCtx : DriverCtx {
+    const std::vector<uint8_t>* bytes = nullptr;
+    size_t pos = 0;
+  };
+  BytesDecode out;
+  DecodeResult res;
+  MemCtx ctx;
+  ctx.res = &res;
+  ctx.bytes = &jpg;
+  std::vector<uint8_t> pool(poolBytes);
+  JDEC jdec;
+  out.jr = jd_prepare(
+      &jdec,
+      [](JDEC* jd, uint8_t* buf, const size_t n) -> size_t {
+        auto& c = *static_cast<MemCtx*>(static_cast<DriverCtx*>(jd->device));
+        const size_t take = std::min(n, c.bytes->size() - c.pos);
+        if (buf) memcpy(buf, c.bytes->data() + c.pos, take);
+        c.pos += take;
+        return take;
+      },
+      pool.data(), pool.size(), static_cast<DriverCtx*>(&ctx));
+  if (out.jr != JDR_OK) return out;
+  out.poolLeft = jdec.sz_pool;
+  ctx.bufW = jdec.width;
+  res.gray.assign(static_cast<size_t>(jdec.width) * jdec.height, 0);
+  out.jr = jd_decomp(&jdec, driverOutput, 0);
+  out.gray = std::move(res.gray);
+  return out;
+}
+
+}  // namespace
+
+TEST(JpegDecoder, ATableDefinedAgainTakesThePlaceOfTheFirst) {
+  for (const char* name : {"contrast_420.jpg", "busy_444_base.jpg", "busy_gray.jpg"}) {
+    SCOPED_TRACE(name);
+    const std::vector<uint8_t> jpg = jpeg_test::readFile(fixture(name));
+    const BytesDecode plain = decodeBytes(jpg);
+    ASSERT_EQ(plain.jr, JDR_OK);
+    const std::vector<uint8_t> tables = jpeg_test::tableSegments(jpg);
+    ASSERT_FALSE(tables.empty());
+
+    // The file's tables four times more: the same pixels, and not a byte more of the pool.
+    std::vector<uint8_t> four;
+    for (int i = 0; i < 4; ++i) four.insert(four.end(), tables.begin(), tables.end());
+    const BytesDecode repeated = decodeBytes(jpeg_test::beforeScan(jpg, four));
+    ASSERT_EQ(repeated.jr, JDR_OK);
+    EXPECT_TRUE(repeated.gray == plain.gray);
+    EXPECT_EQ(repeated.poolLeft, plain.poolLeft) << "a table defined again took new blocks";
+
+    // Other tables in between, then the file's again: the last definition counts. Tables of one code each are
+    // smaller than the file's, which then needs new code and symbol blocks; tables of 200 AC codes are larger, and
+    // the file's are written into theirs. Flat quantisers stand in for the file's.
+    const auto [huffman, quantisers] = jpeg_test::tableIds(jpg);
+    for (const bool larger : {false, true}) {
+      SCOPED_TRACE(larger ? "larger tables between" : "smaller tables between");
+      std::vector<uint8_t> other;
+      for (const auto& [cls, id] : huffman) {
+        jpeg_test::appendSegment(
+            other, 0xC4,
+            larger ? jpeg_test::huffmanTable(cls, id, 8, cls ? 200 : 12) : jpeg_test::huffmanTable(cls, id, 1, 1));
+      }
+      for (const uint8_t id : quantisers) {
+        const auto q = jpeg_test::flatQuantiser(id, 1);
+        other.insert(other.end(), q.begin(), q.end());
+      }
+      std::vector<uint8_t> extra = other;
+      extra.insert(extra.end(), tables.begin(), tables.end());
+      const BytesDecode between = decodeBytes(jpeg_test::beforeScan(jpg, extra));
+      ASSERT_EQ(between.jr, JDR_OK);
+      EXPECT_TRUE(between.gray == plain.gray) << "decoded with tables that were defined over";
+      // The other tables first of all, before the file's own.
+      const BytesDecode first = decodeBytes(jpeg_test::afterSoi(jpg, other));
+      ASSERT_EQ(first.jr, JDR_OK);
+      EXPECT_TRUE(first.gray == plain.gray) << "decoded with tables that were defined over";
+      // And the other tables last: they are the ones the scan gets.
+      const BytesDecode last = decodeBytes(jpeg_test::beforeScan(jpg, other));
+      EXPECT_FALSE(last.jr == JDR_OK && last.gray == plain.gray);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The decoder's exact output, pinned: each baseline fixture at every scale, as the result, the
+// extent and a hash of the pixels. Between them the fixtures take every MCU layout (one-block gray,
+// 1x1, 2x1 and 2x2 colour, part-filled at the edges), Huffman codes longer than the 10-bit lookup,
+// restart markers and a stream that ends without EOI. A change to the decoder that is meant to be
+// bit-identical leaves every row alone; one that changes pixels shows here which scales it changed.
+// ---------------------------------------------------------------------------
+namespace {
+
+uint32_t fnv1a(const std::vector<uint8_t>& bytes) {
+  uint32_t hash = 2166136261u;
+  for (const uint8_t b : bytes) hash = (hash ^ b) * 16777619u;
+  return hash;
+}
+
+}  // namespace
+
+TEST(JpegDecoder, BaselineFixturesDecodeToTheirPinnedPixels) {
+  struct Pin {
+    const char* name;
+    uint8_t scale;
+    JRESULT jr;
+    int width;
+    int height;
+    uint32_t hash;
+  };
+  static const Pin PINS[] = {
+      {"busy_gray.jpg", 0, JDR_OK, 64, 48, 0x89a4d8ccu},
+      {"busy_gray.jpg", 1, JDR_OK, 32, 24, 0x9694d37au},
+      {"busy_gray.jpg", 2, JDR_OK, 16, 12, 0x3f9fbecau},
+      {"busy_gray.jpg", 3, JDR_OK, 8, 6, 0x29bda01u},
+      {"busy_444_base.jpg", 0, JDR_OK, 150, 90, 0x9fd737b9u},
+      {"busy_444_base.jpg", 1, JDR_OK, 75, 45, 0xa9cbe726u},
+      {"busy_444_base.jpg", 2, JDR_OK, 37, 22, 0x47b47fb9u},
+      {"busy_444_base.jpg", 3, JDR_OK, 18, 11, 0xb2d25c0du},
+      {"busy_422_base.jpg", 0, JDR_OK, 117, 61, 0xfb4660f1u},
+      {"busy_422_base.jpg", 1, JDR_OK, 58, 30, 0x33aa8bf9u},
+      {"busy_422_base.jpg", 2, JDR_OK, 29, 15, 0x72e81edfu},
+      {"busy_422_base.jpg", 3, JDR_OK, 14, 7, 0xbd6f9a28u},
+      {"contrast_420.jpg", 0, JDR_OK, 96, 64, 0x1b9c4ff5u},
+      {"contrast_420.jpg", 1, JDR_OK, 48, 32, 0x7f4a26b2u},
+      {"contrast_420.jpg", 2, JDR_OK, 24, 16, 0xf1f489b9u},
+      {"contrast_420.jpg", 3, JDR_OK, 12, 8, 0x119ba5b3u},
+      {"odd_420.jpg", 0, JDR_OK, 35, 53, 0xd983532u},
+      {"odd_420.jpg", 1, JDR_OK, 17, 26, 0xef9cc399u},
+      {"odd_420.jpg", 2, JDR_OK, 8, 13, 0xb160cd84u},
+      {"odd_420.jpg", 3, JDR_OK, 4, 6, 0x5a838020u},
+      {"prog_full_420_base.jpg", 0, JDR_OK, 203, 141, 0xa1c1efe8u},
+      {"prog_full_420_base.jpg", 1, JDR_OK, 101, 70, 0xd92770f1u},
+      {"prog_full_420_base.jpg", 2, JDR_OK, 50, 35, 0x1579867fu},
+      {"prog_full_420_base.jpg", 3, JDR_OK, 25, 17, 0x15ab0d5u},
+      {"prog_full_420_base_rst.jpg", 0, JDR_OK, 203, 141, 0xa1c1efe8u},
+      {"prog_full_420_base_rst.jpg", 1, JDR_OK, 101, 70, 0xd92770f1u},
+      {"prog_full_420_base_rst.jpg", 2, JDR_OK, 50, 35, 0x1579867fu},
+      {"prog_full_420_base_rst.jpg", 3, JDR_OK, 25, 17, 0x15ab0d5u},
+      {"ramp_420_480.jpg", 0, JDR_OK, 480, 32, 0xfd79b345u},
+      {"ramp_420_480.jpg", 1, JDR_OK, 240, 16, 0x45dc1ea5u},
+      {"ramp_420_480.jpg", 2, JDR_OK, 120, 8, 0x5a6375c5u},
+      {"ramp_420_480.jpg", 3, JDR_OK, 60, 4, 0xea2c456du},
+      {"thin_hlines_gray.jpg", 0, JDR_OK, 32, 600, 0x5bfcb905u},
+      {"thin_hlines_gray.jpg", 1, JDR_OK, 16, 300, 0xd4f59c65u},
+      {"thin_hlines_gray.jpg", 2, JDR_OK, 8, 150, 0xda45ed2du},
+      {"thin_hlines_gray.jpg", 3, JDR_OK, 4, 75, 0xcd07aea9u},
+      {"thin_lines_gray.jpg", 0, JDR_OK, 600, 32, 0xb4d36f05u},
+      {"thin_lines_gray.jpg", 1, JDR_OK, 300, 16, 0xb6405145u},
+      {"thin_lines_gray.jpg", 2, JDR_OK, 150, 8, 0xed129b5u},
+      {"thin_lines_gray.jpg", 3, JDR_OK, 75, 4, 0x22e139a9u},
+      {"thin_lines_gray_noeoi.jpg", 0, JDR_INP, 600, 32, 0xbbbbe835u},
+      {"thin_lines_gray_noeoi.jpg", 1, JDR_INP, 300, 16, 0x8c04e2a5u},
+      {"thin_lines_gray_noeoi.jpg", 2, JDR_INP, 150, 8, 0xc41eeaa9u},
+      {"thin_lines_gray_noeoi.jpg", 3, JDR_INP, 75, 4, 0x5be19364u},
+  };
+  for (const Pin& pin : PINS) {
+    SCOPED_TRACE(std::string(pin.name) + " at 1/" + std::to_string(1 << pin.scale));
+    const DecodeResult dec = decodeGray(fixture(pin.name), pin.scale);
+    const uint32_t hash = fnv1a(dec.gray);
+    EXPECT_TRUE(dec.jr == pin.jr && dec.outRight == pin.width && dec.outBottom == pin.height && hash == pin.hash)
+        << "decoded as {\"" << pin.name << "\", " << int{pin.scale} << ", " << int{dec.jr} << ", " << dec.outRight
+        << ", " << dec.outBottom << ", 0x" << std::hex << hash << "u}";
+  }
 }
 
 // ---------------------------------------------------------------------------

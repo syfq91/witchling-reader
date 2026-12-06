@@ -29,13 +29,16 @@
 #include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
 #include <esp_private/esp_clk.h>
+#include <esp_wifi.h>
 #include <soc/rtc.h>
 
 #include <algorithm>
 #include <cstring>
 #include <vector>
 
+#include "BleRadio.h"
 #include "BootDiagnostics.h"
+#include "ButtonActionCaps.h"
 #include "ButtonEventManager.h"
 #include "CjkUiFonts.h"
 #include "CjkUiPack.h"
@@ -210,6 +213,8 @@ enum class BootResume : uint8_t {
 // startDeepSleep() does not return, so a set latch only ends at the wakeup reset.
 static bool deepSleepInProgress = false;
 
+bool deepSleepSupersedesRestart() { return deepSleepInProgress; }
+
 // Arms the RTC flags setup() reads back after a silent reboot. Single entry point so a new
 // restart target cannot forget to capture the live light state along with the destination.
 static void armSilentReboot(const uint32_t target) {
@@ -277,6 +282,7 @@ static void silentRestartToSleep(bool fromTimeout) {
   restartKeepingFlashArea();
 }
 
+
 // Earliest millis() value at which a held-power-button press is allowed to trigger sleep.
 // Set near the end of setup() so a wake-press held a bit too long does not bounce straight
 // back into deep sleep before the user sees the page.
@@ -301,7 +307,7 @@ static unsigned long allowSleepAt = 0;
 //
 // Serviced by serviceBootPowerRelease(), defined below BootDiag::markPhase().
 static bool bootPowerReleasePending = false;
-static unsigned long bootPowerHighSince = 0;
+static unsigned long bootPowerReleasedSince = 0;
 
 static void logStartupMemory(const char* stage) {
   const uint32_t freeHeap = esp_get_free_heap_size();
@@ -334,10 +340,10 @@ static void serviceBootPowerRelease() {
   // reason it did — the 5 ms debounce is too short for mechanical release bounce.
   constexpr unsigned long RELEASE_STABLE_MS = 200;
   const unsigned long now = millis();
-  if (digitalRead(InputManager::POWER_BUTTON_PIN) == HIGH) {
-    if (bootPowerHighSince == 0) bootPowerHighSince = now;
+  if (!HalGPIO::powerPinPressed()) {
+    if (bootPowerReleasedSince == 0) bootPowerReleasedSince = now;
   } else {
-    bootPowerHighSince = 0;
+    bootPowerReleasedSince = 0;
   }
   // Unconditional, including on the tick that clears the latch: drain() resets every FSM and
   // flushes the sampler's edge queue plus the pending press/release bits, so neither the boot
@@ -345,7 +351,7 @@ static void serviceBootPowerRelease() {
   // It also keeps gpio.wasPressed(BTN_POWER) false, which is what stops the hold-to-sleep
   // timer in loop() from ever starting on the wake press.
   buttonEventManager.drain();
-  if (bootPowerHighSince != 0 && now - bootPowerHighSince >= RELEASE_STABLE_MS) {
+  if (bootPowerReleasedSince != 0 && now - bootPowerReleasedSince >= RELEASE_STABLE_MS) {
     bootPowerReleasePending = false;
     // Stamped here rather than in setup(), so `rel` in the boot trace still reports how long
     // the user kept holding past the point the device was ready — it just no longer costs
@@ -386,12 +392,15 @@ static void onSleepStep(HalPowerManager::SleepStep step, unsigned long waitedMs,
   }
 }
 
+// Stores loaded after the first boot paint so wake paints sooner.
+static void loadDeferredStores() { OPDS_STORE.loadFromFile(); }
+
 // Enter deep sleep mode. fromTimeout=true marks an auto-sleep. `trigger` is diagnostics only —
 // it does not change behaviour, it just records which gesture asked for the sleep, which is
 // the first thing a "it did not wake up" report needs pinned down.
 void enterDeepSleep(bool fromTimeout = false, BootDiag::SleepTrigger trigger = BootDiag::SleepTrigger::PowerHold) {
   LOG_DBG("MAIN", "enterDeepSleep called at millis=%lu, powerBtn isPressed=%d, rawPin=%d", millis(),
-          gpio.isPressed(HalGPIO::BTN_POWER), digitalRead(InputManager::POWER_BUTTON_PIN) == LOW);
+          gpio.isPressed(HalGPIO::BTN_POWER), HalGPIO::powerPinPressed());
   // The web server activity releases BOTH framebuffers for WiFi heap
   // (releaseFrameBuffers() nulls the renderer's pointer). SleepActivity would
   // render the sleep screen into nullptr and crash, so reboot instead: setup()
@@ -432,6 +441,11 @@ void enterDeepSleep(bool fromTimeout = false, BootDiag::SleepTrigger trigger = B
   // The trade-off, deliberately taken: for the ~700 ms the book takes to open there is no
   // on-screen acknowledgement of the wake press. The panel is not blank — it still physically
   // holds the sleep screen — so this reads as "not woken yet" rather than as a fault.
+  //
+  // Where the page can be saved and painted while the book opens (saveWakePage), the wake paints
+  // it first instead: that frame IS the page, so the sync is spent on it, and the book opens
+  // during its waveform. The reader's own refresh is then a FAST over it. X3, 2026-12-01: the
+  // card read 1 MB during that waveform without slowing it.
   const bool resumeIntoReader = APP_STATE.lastSleepFromReader && !APP_STATE.openEpubPath.empty();
   APP_STATE.showBootScreen = !resumeIntoReader;
 
@@ -443,9 +457,8 @@ void enterDeepSleep(bool fromTimeout = false, BootDiag::SleepTrigger trigger = B
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
   }
-
-  // Commit to sleeping before goToSleep() runs the outgoing activity's onExit():
-  // a WiFi activity would otherwise silentRestart() here and reboot instead.
+  // Under powerLock, at the normal clock its deinit needs. A stop the SDK cannot finish within its wait is left to the
+  // deep sleep, which powers the controller down with the rest of the chip.
   deepSleepInProgress = true;
   activityManager.goToSleep(fromTimeout);
 
@@ -468,7 +481,7 @@ void enterDeepSleep(bool fromTimeout = false, BootDiag::SleepTrigger trigger = B
   // defines instead of mid-transaction with a dirty cache.
   Storage.prepareForSleep();
   LOG_DBG("MAIN", "Entering deep sleep (powerBtn isPressed=%d, rawPin=%d)", gpio.isPressed(HalGPIO::BTN_POWER),
-          digitalRead(InputManager::POWER_BUTTON_PIN) == LOW);
+          HalGPIO::powerPinPressed());
 
   powerManager.startDeepSleep(gpio, false);
 }
@@ -496,6 +509,11 @@ void applyUiFontScale() {
     LOG_ERR("MAIN", "UI font ladder step 0 stale: table %d/%d/%d, fonts %d/%d/%d", step.small, step.body, step.title,
             live[0], live[1], live[2]);
   }
+}
+
+void applyUiLook() {
+  applyUiFontScale();
+  UITheme::getInstance().reload();
 }
 
 namespace {
@@ -804,8 +822,8 @@ void setup() {
   // latch0 is GPIO13; the X3 profiles leave latch0 unassigned and carry GPIO13 as their
   // SD rail enable, which wants HIGH at boot anyway. selectDevice() in gpio.begin()
   // re-runs holdPowerRails() with the resolved profile. It stays ahead of the serial
-  // bring-up below because that one spends 250 ms in delay(): on a non-self-latching
-  // unit the rail must already be held before anything blocks for that long.
+  // bring-up below because that one can spend up to 250 ms in delay(): on a
+  // non-self-latching unit the rail must already be held before anything blocks for that long.
   BoardConfig::holdPowerRails();
 
   // On a power-on reset the RTC timer started with the rail, so it minus millis() is what ran before the app: the ROM
@@ -825,7 +843,7 @@ void setup() {
   // whichever press type(s) the user configured to put the device to sleep.
   SETTINGS.loadStartupFromNvs();
   BootDiag::markPhase(BootPhase::NvsSettings);
-  // Ahead of the serial bring-up below: its 250 ms delay() used to come first, and a press
+  // Ahead of the serial bring-up below: its delay() used to come first, and a press
   // released during it found the pin HIGH and was refused, so it lengthened the hold every
   // wake needs, release builds included. Neither this nor the NVS read logs anything, which
   // is all the TX timeout below has to come first for.
@@ -837,7 +855,10 @@ void setup() {
   BootDiag::markPhase(BootPhase::WakeGate);
 
 #ifdef ENABLE_SERIAL_LOG
-  delay(250);
+  constexpr unsigned long kUsbEnumerationFloorMs = 250;
+  if (const unsigned long appMs = millis(); appMs < kUsbEnumerationFloorMs) {
+    delay(kUsbEnumerationFloorMs - appMs);
+  }
   Serial.begin(115200);
 #endif
 #if defined(ENABLE_SERIAL_LOG) && defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
@@ -927,6 +948,22 @@ void setup() {
   HalI2cBus::ensureBusStarted();
   powerManager.begin();
   halTiltSensor.begin();
+
+  // The board's Wi-Fi TX-power ceiling (BoardProfile::wifiMaxTxPower, quarter-dBm): only the
+  // EEGO A4 sets one, 15 dBm, the cap its stock firmware applies. The IDF takes it only once
+  // Wi-Fi has started, so it is applied on every STA and AP start rather than at each place
+  // that brings Wi-Fi up. Compiled in only for a build whose board has a cap; the one build
+  // that holds two boards (X3 + X4) has none.
+  // Ported from crosspoint-reader/crosspoint-reader PR #3993
+  // ("fix: Add WiFi TX power limit configuration", Justin Mitchell).
+  if constexpr (BoardConfig::DEFAULT_DEVICE.wifiMaxTxPower != 0) {
+    const auto applyTxCap = [](arduino_event_id_t, arduino_event_info_t) {
+      const esp_err_t err = esp_wifi_set_max_tx_power(static_cast<int8_t>(BoardConfig::ACTIVE.wifiMaxTxPower));
+      if (err != ESP_OK) LOG_ERR("WIFI", "TX power cap failed: %d", err);
+    };
+    WiFi.onEvent(applyTxCap, ARDUINO_EVENT_WIFI_STA_START);
+    WiFi.onEvent(applyTxCap, ARDUINO_EVENT_WIFI_AP_START);
+  }
   gpio_deep_sleep_hold_dis();  // Release deep sleep GPIO hold state from previous sleep cycle
   BootDiag::markPhase(BootPhase::HwInit);
 
@@ -956,7 +993,7 @@ void setup() {
           HalGPIO::wakeVerdictName(BootDiag::wakeCheck().verdict), BootDiag::wakeCheck().decidedAtMs,
           BootDiag::wakeCheck().heldMs, BootDiag::wakeCheck().requiredMs);
   LOG_DBG("MAIN", "Wakeup reason: %d, millis=%lu, rawPowerPin=%d", static_cast<int>(wakeupReason), millis(),
-          digitalRead(InputManager::POWER_BUTTON_PIN) == LOW);
+          HalGPIO::powerPinPressed());
 #ifdef ENABLE_BOOT_HEAP_DIAGNOSTICS
   // Re-log the boot-time heap integrity results now that serial is open. The three
   // probes bracket the boot phases: preCtors CORRUPT ⇒ IDF/Arduino SDK init;
@@ -1083,10 +1120,10 @@ void setup() {
   I18N.setPackExtension(&CjkUiFonts::packExtension());
   I18N.loadSettings();
   HyphenationPacks::begin();
-  OPDS_STORE.loadFromFile();
   UITheme::getInstance().reload();
   ButtonNavigator::setMappedInputManager(mappedInputManager);
   buttonEventManager.setReaderOnTopQuery([] { return activityManager.currentIsReaderActivity(); });
+
 
   // Navigation follows the screen, not the panel: rotating the device rotates which physical
   // button means "up". The input layer sits below the renderer and so cannot ask it directly —
@@ -1134,6 +1171,24 @@ void setup() {
   // framebuffer, rather than the 10 KB parse arena: the X4 Pro's resident builds laid out at less than half the speed.
   if (HalCapabilities::keepsSecondaryBuffer()) Section::setOwnedBuildRegionBytes(WordShapeCache::kLargeArenaBytes);
 
+  // A wake straight back into the book (the last branch of the routing below). Decided before the paint, so that the
+  // boot-loop guard -- the path cleared from the state until the reader has opened the book -- goes into the one state
+  // write the Quick Resume and reader-resume branches make anyway, ahead of their paint: a resume writes state.json
+  // once here and once when the reader is in, not twice here. Back is the one held through the wake.
+  const bool wakeIntoBook = APP_STATE.lastSleepFromReader && !APP_STATE.openEpubPath.empty();
+  const bool resumeIntoBook = !recoveryFirmwareMode && resume != BootResume::Silent && wakeIntoBook &&
+                              !mappedInputManager.isPressed(MappedInputManager::Button::Back) &&
+                              APP_STATE.readerActivityLoadCount == 0;
+  const std::string resumePath = resumeIntoBook ? APP_STATE.openEpubPath : std::string();
+  if (resumeIntoBook) {
+    APP_STATE.openEpubPath = "";
+    APP_STATE.readerActivityLoadCount++;
+  }
+  // The saves below come before the book opens, so they skip state-copy.json (CrossPointState::Copy). A cut one
+  // leaves state.json unreadable and the next boot loads the copy the last sleep wrote, which resumes into the book
+  // once more: its own wake writes the boot-loop guard again before the book opens.
+  bool stateSaved = false;
+
   switch (resume) {
     case BootResume::Silent:
       // After a silent reboot the panel still shows the previous session's pixels but
@@ -1148,7 +1203,8 @@ void setup() {
       // the reader's own first render lands, so the X3's single mandatory full sync is spent on
       // the page instead of an interstitial. Still re-arms the splash for the next plain boot.
       APP_STATE.showBootScreen = true;
-      APP_STATE.saveToFile();
+      APP_STATE.saveToFile(CrossPointState::Copy::Skip);
+      stateSaved = true;
       // Because nothing painted, that first render lands on a panel still holding the sleep image
       // while begin() has just cleared the SDK's RED-RAM diff buffer — and seamless=true above
       // skipped the resync that would otherwise rebase it. A FAST refresh only flips the pixels
@@ -1174,7 +1230,9 @@ void setup() {
   // The paints above are synchronous (BootActivity::onEnter -> displayBuffer), so this
   // stamp is the moment the panel finished the waveform — i.e. when the user actually
   // sees the logo. On a power-button boot it is also the first visible feedback of any
-  // kind, which is what makes the gap back to `gate` the number that matters.
+  // kind, which is what makes the gap back to `gate` the number that matters. A restored
+  // page started without waiting is the exception: this stamps its start, and the page is
+  // on the glass about one waveform later (the X3's _full: ~0.9 s).
   BootDiag::markPhase(BootPhase::FirstPaint);
 
   // Split checkpoints: two boots of the same firmware differed by 14780 B of free heap and, far
@@ -1184,6 +1242,7 @@ void setup() {
   // what decides whether a big chapter's section build finishes or aborts, so it needs to be
   // attributable to one of these three stores rather than inferred across boots.
   logStartupMemory("before_stores");
+  loadDeferredStores();
   // The recent-books list is not loaded here, nor anywhere: each call reads what it needs from
   // recent-books.bin (RecentBooksStore). Loaded at boot it split the largest free block for the
   // session -- the reader opened every book with 45 KB of it instead of 61 KB (X3).
@@ -1215,20 +1274,17 @@ void setup() {
     // through to the sleep-wake "resume reader" logic, which fires on stale
     // openEpubPath + lastSleepFromReader from a prior session.
     activityManager.goHome();
-  } else if (APP_STATE.openEpubPath.empty() || !APP_STATE.lastSleepFromReader ||
-             mappedInputManager.isPressed(MappedInputManager::Button::Back) || APP_STATE.readerActivityLoadCount > 0) {
+  } else if (!resumeIntoBook) {
     activityManager.goHome();
   } else {
-    // Clear app state to avoid getting into a boot loop if the epub doesn't load
-    const auto path = APP_STATE.openEpubPath;
-    APP_STATE.openEpubPath = "";
-    APP_STATE.readerActivityLoadCount++;
-    APP_STATE.saveToFile();
+    // The state already holds the boot-loop guard (resumeIntoBook, above): on the card if a resume branch wrote it,
+    // here otherwise (the splash), before the book is opened.
+    if (!stateSaved) APP_STATE.saveToFile(CrossPointState::Copy::Skip);
     // This is the wake-straight-back-into-the-book branch: tell the wake trace that the open
     // it is about to see is a resume, so its summary line separates resume cost from the cost
     // of an ordinary library open.
     WakeTrace::armResume();
-    activityManager.goToReader(path);
+    activityManager.goToReader(resumePath);
   }
 
   BootDiag::markPhase(BootPhase::ActivityRoute);
@@ -1239,7 +1295,7 @@ void setup() {
   // Skip on silent reboot: the firmware triggered the restart, so the button isn't held.
   if (!isSilentReboot) {
     bootPowerReleasePending = true;
-    bootPowerHighSince = 0;
+    bootPowerReleasedSince = 0;
   }
   // All boot-time power-button handling (which drives inputMgr.update() directly)
   // is done — hand button sampling to the background sampler so presses are caught
@@ -1259,6 +1315,7 @@ void setup() {
   allowSleepAt = millis() + 2000;
   BootDiag::logSummary();
   logStartupMemory("setup_complete");
+  // Keep the serial log ready.
 }
 
 void loop() {
@@ -1481,20 +1538,32 @@ void loop() {
     // gesture path runs exactly the same code: a gesture bound to "Reader Menu"
     // must do precisely what a button bound to it does, and two copies of this
     // ladder would not stay that way. Returns false only when the device is on
-    // its way into deep sleep and the caller must stop.
-    auto runAction = [&](const BA action) -> bool {
+    // its way into deep sleep and the caller must stop. `pagesTurnedAhead`: a Double
+    // whose Short already turned a page (ButtonEvent::shortWentAhead).
+    auto runAction = [&](const BA action, const uint8_t pagesTurnedAhead) -> bool {
+      if (isReaderScopedAction(action)) {
+        activityManager.dispatchButtonAction(action, pagesTurnedAhead);
+        return true;
+      }
       switch (action) {
         case BA::BTN_PAGE_FORWARD:
-          activityManager.dispatchButtonAction(BA::BTN_PAGE_FORWARD);
-          break;
         case BA::BTN_PAGE_BACK:
-          activityManager.dispatchButtonAction(BA::BTN_PAGE_BACK);
-          break;
         case BA::BTN_PAGE_FORWARD_10:
-          activityManager.dispatchButtonAction(BA::BTN_PAGE_FORWARD_10);
-          break;
         case BA::BTN_PAGE_BACK_10:
-          activityManager.dispatchButtonAction(BA::BTN_PAGE_BACK_10);
+        case BA::BTN_OPEN_TOC:
+        case BA::BTN_STAR_PAGE:
+        case BA::BTN_FOOTNOTES:
+        case BA::BTN_NEXT_SECTION:
+        case BA::BTN_PREV_SECTION:
+        case BA::BTN_EXIT_READER:
+        case BA::BTN_READER_MENU:
+        case BA::BTN_READER_BARS:
+        case BA::BTN_CYCLE_FONT_SIZE:
+        case BA::BTN_CYCLE_ORIENTATION:
+        case BA::BTN_QUICK_OVERRIDES:
+        case BA::BTN_DICTIONARY:
+        case BA::BTN_SYNC_PROGRESS:
+          activityManager.dispatchButtonAction(action, pagesTurnedAhead);
           break;
         case BA::BTN_GO_HOME:
           activityManager.goHome();
@@ -1527,52 +1596,13 @@ void loop() {
           }
           break;
         }
-        case BA::BTN_OPEN_TOC:
-          activityManager.dispatchButtonAction(BA::BTN_OPEN_TOC);
-          break;
         case BA::BTN_OPEN_BOOKMARKS:
           activityManager.goToGlobalBookmarks();
-          break;
-        case BA::BTN_STAR_PAGE:
-          activityManager.dispatchButtonAction(BA::BTN_STAR_PAGE);
-          break;
-        case BA::BTN_FOOTNOTES:
-          activityManager.dispatchButtonAction(BA::BTN_FOOTNOTES);
-          break;
-        case BA::BTN_NEXT_SECTION:
-          activityManager.dispatchButtonAction(BA::BTN_NEXT_SECTION);
-          break;
-        case BA::BTN_PREV_SECTION:
-          activityManager.dispatchButtonAction(BA::BTN_PREV_SECTION);
-          break;
-        case BA::BTN_EXIT_READER:
-          activityManager.dispatchButtonAction(BA::BTN_EXIT_READER);
-          break;
-        case BA::BTN_READER_MENU:
-          activityManager.dispatchButtonAction(BA::BTN_READER_MENU);
-          break;
-        case BA::BTN_READER_BARS:
-          activityManager.dispatchButtonAction(BA::BTN_READER_BARS);
           break;
         case BA::BTN_CONFIRM:
           mappedInputManager.injectLogicalPress(B::Confirm);
           buttonEventManager.pushEventFront(
               {B::Confirm, ButtonEventManager::PressType::Short, millis(), /*bypassActionMapping=*/true});
-          break;
-        case BA::BTN_CYCLE_FONT_SIZE:
-          activityManager.dispatchButtonAction(BA::BTN_CYCLE_FONT_SIZE);
-          break;
-        case BA::BTN_CYCLE_ORIENTATION:
-          activityManager.dispatchButtonAction(BA::BTN_CYCLE_ORIENTATION);
-          break;
-        case BA::BTN_QUICK_OVERRIDES:
-          activityManager.dispatchButtonAction(BA::BTN_QUICK_OVERRIDES);
-          break;
-        case BA::BTN_DICTIONARY:
-          activityManager.dispatchButtonAction(BA::BTN_DICTIONARY);
-          break;
-        case BA::BTN_SYNC_PROGRESS:
-          activityManager.dispatchButtonAction(BA::BTN_SYNC_PROGRESS);
           break;
         case BA::BTN_IGNORE:
           // Explicit "do nothing": swallow the event so neither a global action nor the
@@ -1591,34 +1621,48 @@ void loop() {
     mappedInputManager.setConfirmWaitsForGesture(confirmWaits);
 
     ButtonEventManager::ButtonEvent ev;
-    std::vector<ButtonEventManager::ButtonEvent> defaultEvents;
-    defaultEvents.reserve(8);
+    ButtonEventManager::ButtonEvent defaultEvents[ButtonEventManager::MAX_QUEUED_EVENTS];
+    int defaultCount = 0;
+    const auto leaveToScreen = [&](const ButtonEventManager::ButtonEvent& event) {
+      if (defaultCount < ButtonEventManager::MAX_QUEUED_EVENTS) defaultEvents[defaultCount++] = event;
+    };
+    const auto takeShortLeftToScreen = [&](const B button) {
+      for (int i = 0; i < defaultCount; ++i) {
+        const ButtonEventManager::ButtonEvent& left = defaultEvents[i];
+        if (left.button != button || left.type != ButtonEventManager::PressType::Short || left.bypassActionMapping) {
+          continue;
+        }
+        for (int j = i; j + 1 < defaultCount; ++j) defaultEvents[j] = defaultEvents[j + 1];
+        --defaultCount;
+        return true;
+      }
+      return false;
+    };
     while (buttonEventManager.consumeEvent(ev)) {
       if (ev.bypassActionMapping) {
-        defaultEvents.push_back(ev);
+        leaveToScreen(ev);
         continue;
       }
       const uint8_t action = actionFor(ev);
-      // Fall through to the activity when the event has no global effect here: either an
-      // explicit Default mapping, or a reader-scoped action while not in the reader -- unless the
-      // screen on top takes that action from this button (Activity::takesButtonAction()) -- or a
-      // Confirm the screen keeps for itself (Activity::keepsConfirmGestures()).
       const bool keptByScreen = ev.button == B::Confirm && activityManager.currentKeepsConfirmGestures();
       if (keptByScreen || action == BA::BTN_DEFAULT ||
           (isReaderScopedAction(action) &&
            !activityManager.currentTakesButtonAction(static_cast<BA>(action), ev.button))) {
-        defaultEvents.push_back(ev);
+        leaveToScreen(ev);
         continue;
       }
-      if (!runAction(static_cast<BA>(action))) return;
+      uint8_t pagesTurnedAhead = ev.shortWentAhead ? 1 : 0;
+      if (pagesTurnedAhead > 0 && takeShortLeftToScreen(ev.button)) pagesTurnedAhead = 0;
+      if (!runAction(static_cast<BA>(action), pagesTurnedAhead)) return;
     }
 
-    for (auto it = defaultEvents.rbegin(); it != defaultEvents.rend(); ++it) {
-      if (confirmWaits && it->button == B::Confirm && !it->offeredToPolling) {
+    for (int i = defaultCount - 1; i >= 0; --i) {
+      ButtonEventManager::ButtonEvent& held = defaultEvents[i];
+      if (confirmWaits && held.button == B::Confirm && !held.offeredToPolling) {
         mappedInputManager.injectLogicalPress(B::Confirm);
-        it->offeredToPolling = true;
+        held.offeredToPolling = true;
       }
-      buttonEventManager.pushEventFront(*it);
+      buttonEventManager.pushEventFront(held);
     }
   }
 

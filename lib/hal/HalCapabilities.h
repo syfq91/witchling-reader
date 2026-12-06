@@ -24,7 +24,7 @@
 //
 // The call sites have moved over: board questions to the predicates here, panel
 // questions to the SDK's display (GfxRenderer::fastRefreshNeedsHostFrame(),
-// asyncRefreshHoldsFrameBuffer(), ghostsUnderFastRefresh()), key placement to
+// asyncRefreshHoldsFrameBuffer()), key placement to
 // ButtonGeometry. Each answers as `deviceIsX3()` did on every shipped board.
 //
 // `deviceIsX3()` itself stays for the one question it IS: which C3 board this is.
@@ -157,11 +157,30 @@ inline float uiScale() { return 1.0f; }
 // FAST ghosts badly enough on this panel that the UI cannot rely on each screen's own cleaning:
 inline bool clearsGhostsOnEveryScreen() { return false; }
 
+inline bool halfRefreshFlashesBlack() { return false; }
+inline bool panelIdlesThroughControllerSleep() { return false; }
+inline bool powersPanelOffWhenIdle() { return false; }
+inline unsigned long panelIdlePowerOffAfterMs() { return 120000; }
+
+struct ImageGray4Levels {
+  uint8_t thresholds[3];
+  uint8_t feedback[4];
+};
+inline constexpr ImageGray4Levels kUnmeasuredImageGray4 = {{30, 50, 140}, {0, 85, 170, 255}};
+inline constexpr ImageGray4Levels kX4ImageGray4 = {{24, 68, 172}, {0, 36, 192, 255}};
+inline ImageGray4Levels imageGray4Levels() {
+  return BoardConfig::ACTIVE.displayController == BoardConfig::DisplayController::SSD1677 ? kX4ImageGray4
+                                                                                           : kUnmeasuredImageGray4;
+}
+
 // The panel can show gray at all.
 inline bool panelShowsGray() { return true; }
 
 // Every S3 build: the secondary framebuffer is never given up...
 inline bool keepsSecondaryBuffer() { return false; }
+
+inline bool offersSyncSetupInReader() { return false; }
+inline bool buildsInPsram() { return false; }
 
 // True when an image decode can run through a refresh...
 inline bool decodesThroughRefresh() { return false; }
@@ -175,6 +194,10 @@ inline bool hasFrontlight() { return false; }
 
 // A frontlight on a board whose hardware RTC keeps the time of day through sleep (none on X4).
 inline bool hasFrontlightAndRtc() { return false; }
+
+inline bool restartsAfterWifiSession() { return true; }
+inline bool defersUiLookChange() { return true; }
+constexpr bool hasBleRadio() { return false; }
 
 // The frontlight has a second (warm) channel.
 inline bool hasColorTemperature() { return false; }

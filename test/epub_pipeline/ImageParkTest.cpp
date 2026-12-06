@@ -14,13 +14,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "../jpeg_decoder/JpegSegments.h"
 #include "CooperativeAbort.h"
 #include "Epub/blocks/ImageBlock.h"
 #include "Epub/converters/JpegToFramebufferConverter.h"
@@ -28,6 +31,7 @@
 #include "GfxRenderer.h"
 #include "HalStorage.h"
 #include "ProgressiveJpeg.h"
+#include "tjpgd.h"
 
 namespace fs = std::filesystem;
 
@@ -269,6 +273,48 @@ TEST_P(ImageParkFixture, ADamagedPartialFileStartsOverNextTime) {
   EXPECT_EQ(read(c.cachePath), read(ref.cachePath));
 }
 
+// A checkpoint whose TJpgDec cursor jd_decomp_rows() could not have left -- inside a row of MCUs, or past the
+// image -- fails that one decode and clears the way, as a damaged partial file does (image decoder review
+// 2026-11-30, S4). The progressive session's fields have their own tests (ProgressiveCheckpointTest).
+struct BaselineParkFixture : ImageParkFixture {};
+
+TEST_P(BaselineParkFixture, ADamagedCursorStartsOverNextTime) {
+  const RenderConfig ref = config("ref", 150, 104, false);
+  ASSERT_FALSE(decodeOnce(ref, 0));
+
+  // The baseline state ends the checkpoint (park::BaselineState), its cursor first.
+  struct BaselineTail {
+    JDCURSOR cursor;
+    uint32_t wreg;
+    uint32_t nextByte;
+    int16_t dcv[3];
+    uint8_t dbit;
+    uint8_t marker;
+  };
+  for (const uint32_t shift : {1u, 1u << 20}) {
+    SCOPED_TRACE("cursor moved by " + std::to_string(shift));
+    const RenderConfig c = config("cursor_" + std::to_string(shift));
+    ASSERT_TRUE(decodeOnce(c, 3));
+    std::vector<uint8_t> bytes = read(c.checkpointPath);
+    ASSERT_GE(bytes.size(), sizeof(BaselineTail));
+    BaselineTail tail;
+    memcpy(&tail, bytes.data() + bytes.size() - sizeof(tail), sizeof(tail));
+    ASSERT_EQ(tail.cursor.started, 1) << "the tail is not the baseline state";
+    ASSERT_EQ(tail.cursor.done, 0);
+    ASSERT_GT(tail.cursor.y, 0u);
+    tail.cursor.y += shift;
+    memcpy(bytes.data() + bytes.size() - sizeof(tail), &tail, sizeof(tail));
+    std::ofstream(c.checkpointPath, std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+
+    JpegToFramebufferConverter converter;
+    EXPECT_FALSE(converter.decodeToFramebuffer(image(), renderer, c)) << "this decode fails";
+    EXPECT_FALSE(fs::exists(c.checkpointPath));
+    ASSERT_FALSE(decodeOnce(c, 0));
+    EXPECT_EQ(read(c.cachePath), read(ref.cachePath));
+  }
+}
+
 // A pass that cannot cache (the heap gate refused one) must not throw a parked decode away: it
 // draws without touching the parked partial files, and the next pass with room resumes. It used to
 // discard the checkpoint, so a page render on a tight heap undid the image lane's work.
@@ -324,6 +370,8 @@ TEST_P(ImageParkFixture, WithoutACheckpointPathADecodeDoesNotPark) {
 INSTANTIATE_TEST_SUITE_P(ProgressiveAndBaseline, ImageParkFixture,
                          testing::Values("prog_full_420.jpg", "prog_full_420_base.jpg", "prog_full_gray.jpg",
                                          "prog_full_420_base_rst.jpg"));
+INSTANTIATE_TEST_SUITE_P(Baseline, BaselineParkFixture,
+                         testing::Values("prog_full_420_base.jpg", "prog_full_420_base_rst.jpg"));
 
 // Guards the restart fixture itself: restart markers only change the entropy coding, so the same
 // picture with and without them must decode to the same caches -- else the park tests above would
@@ -622,6 +670,43 @@ TEST_F(FailedDecodeFixture, AHeapThatRefusesTheDecodeIsNotAFailure) {
   EXPECT_TRUE(block.hasPixelCache()) << "decoded once the memory is back";
 }
 
+// Headers TJpgDec's fixed pool cannot hold (JDR_MEM1), or a segment longer than its input buffer (JDR_MEM2): the
+// file's, since the pool is the same size on every try (image decoder review 2026-11-30, C8). Counted as memory, the
+// picture stayed blank and was decoded again on every pass. The first file defines AC table 0 a hundred times, each
+// with more codes than the last, so each takes new blocks; the second packs three 200-code tables in one segment.
+TEST_F(FailedDecodeFixture, HeadersThePoolCannotHoldDrawTheFrameAndAreAttemptedOnce) {
+  const std::vector<uint8_t> jpg = jpeg_test::readFile(std::string(JPEG_FIXTURE_DIR "/") + "prog_full_420_base.jpg");
+  std::vector<uint8_t> growing;
+  for (int codes = 100; codes < 200; ++codes) {
+    jpeg_test::appendSegment(growing, 0xC4, jpeg_test::huffmanTable(1, 0, 8, codes));
+  }
+  std::vector<uint8_t> oneSegment;
+  for (uint8_t id = 0; id < 2; ++id) {
+    const auto t = jpeg_test::huffmanTable(1, id, 8, 200);
+    oneSegment.insert(oneSegment.end(), t.begin(), t.end());
+  }
+  const auto third = jpeg_test::huffmanTable(1, 0, 8, 200);
+  oneSegment.insert(oneSegment.end(), third.begin(), third.end());
+  std::vector<uint8_t> oversized;
+  jpeg_test::appendSegment(oversized, 0xC4, oneSegment);
+
+  for (const auto& [name, extra] : {std::pair{"pool.jpg", growing}, std::pair{"segment.jpg", oversized}}) {
+    SCOPED_TRACE(name);
+    const fs::path path = work / name;
+    const std::vector<uint8_t> bytes = jpeg_test::afterSoi(jpg, extra);
+    std::ofstream(path, std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    ImageBlock block(path.string(), 150, 104, "");
+    const uint32_t before = image_scratch::decodeFailedCount();
+    const uint32_t shortBefore = image_scratch::heapShortCount();
+    const int rects = renderer.rectsDrawn;
+    for (int pass = 0; pass < 4; ++pass) block.render(renderer, 12, 30, true, true);
+    EXPECT_EQ(before + 1, image_scratch::decodeFailedCount()) << "one decode attempt, not one per pass";
+    EXPECT_EQ(rects + 4, renderer.rectsDrawn) << "the frame on every pass";
+    EXPECT_EQ(shortBefore, image_scratch::heapShortCount()) << "not a lack of memory";
+  }
+}
+
 TEST_F(FailedDecodeFixture, AFileCutInsideItsHeadersDrawsTheFrameAndIsAttemptedOnce) {
   const std::string jpg = cutCopy("prog_full_420_base.jpg", 0.01);
   ImageBlock block(jpg, 150, 104, "");
@@ -632,16 +717,25 @@ TEST_F(FailedDecodeFixture, AFileCutInsideItsHeadersDrawsTheFrameAndIsAttemptedO
   EXPECT_EQ(rects + 4, renderer.rectsDrawn);
 }
 
-TEST_F(FailedDecodeFixture, TheFrameOfACropThatReachesPastTheScreenIsNotDrawn) {
+// A crop's frame is its own rows' box, drawn where they fit. It used to be the whole picture's, so a crop near the
+// bottom of the screen got none: its 40 rows fit, the whole box's 104 did not.
+TEST_F(FailedDecodeFixture, AFailedCropIsFramedInItsOwnRows) {
   const std::string jpg = cutCopy("prog_full_420_base.jpg");
   ImageBlock whole(jpg, 150, 104, "");
   whole.render(renderer, 12, 30, true, true);  // fails, remembered
   const auto crop = whole.makeCrop(0, 40);
   ASSERT_TRUE(crop);
+  static int frameH = 0;
+  frameH = 0;
+  GfxRenderer::onFrame = [](int, int, int, const int h) { frameH = h; };
   const int rects = renderer.rectsDrawn;
-  const int y = renderer.getScreenHeight() - 50;  // the 40 rows fit, the whole box's 104 do not
-  crop->render(renderer, 12, y, true, true);
-  EXPECT_EQ(rects, renderer.rectsDrawn);
+  crop->render(renderer, 12, renderer.getScreenHeight() - 50, true, true);
+  EXPECT_EQ(rects + 1, renderer.rectsDrawn);
+  EXPECT_EQ(frameH, 40);
+  // Where its own rows do not fit either, nothing is drawn (the render's bounds check).
+  crop->render(renderer, 12, renderer.getScreenHeight() - 30, true, true);
+  GfxRenderer::onFrame = nullptr;
+  EXPECT_EQ(rects + 1, renderer.rectsDrawn);
 }
 
 TEST(DecodeFailuresList, HoldsEightAndEvictsTheOldest) {

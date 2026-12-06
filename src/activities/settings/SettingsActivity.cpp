@@ -1,6 +1,7 @@
 #include "SettingsActivity.h"
 
 #include <GfxRenderer.h>
+#include <HalCapabilities.h>
 #include <HalDisplay.h>
 #include <Logging.h>
 
@@ -41,7 +42,6 @@ bool SettingsActivity::releaseBuriedState() {
 }
 
 void SettingsActivity::onEnter() {
-  needsHalfRefresh = true;
   buildRows();
 
   resetUi();
@@ -104,6 +104,8 @@ void SettingsActivity::buildRows() {
          setting.nameId == StrId::STR_TIMEZONE)) {
       return;
     }
+    // On the Bluetooth Remote screen, which the row added below opens.
+    if (setting.nameId == StrId::STR_BLE_REMOTE || setting.nameId == StrId::STR_BLE_SWAP_KEYS) return;
     // Enrich font-family entries with SD card families discovered at boot.
     // The row is the walk's temporary; the screen keeps its own copy, and only that is enriched.
     SettingInfo enriched = setting;
@@ -206,20 +208,23 @@ void SettingsActivity::activateIndex(const int index) {
   const auto& setting = (*currentSettings)[index];
   if (setting.isSeparator) return;
 
+  const uint8_t themeBefore = 0;
+  const uint8_t fontSizeBefore = SETTINGS.uiFontSize;
+
   if (setting.usesSelectorActivity) {
     auto selector = createSelectorActivity(setting, renderer, mappedInput);
     if (selector) {
-      startActivityForResult(std::move(selector), [this](const ActivityResult&) {
+      startActivityForResult(std::move(selector), [this, themeBefore, fontSizeBefore](const ActivityResult&) {
         CrossPointSettings::normalizeDependentSettings(SETTINGS);
         SETTINGS.saveToFile();
-        needsHalfRefresh = true;
+        applyUiLookIfChanged(themeBefore, fontSizeBefore);
         rebuildRowsIfShownChanged();
       });
     }
     return;
   }
 
-  if (setting.type == SettingType::ACTION && tryOpenSliderFor(setting.action, [this] { needsHalfRefresh = true; })) {
+  if (setting.type == SettingType::ACTION && tryOpenSliderFor(setting.action)) {
     return;
   }
 
@@ -227,8 +232,7 @@ void SettingsActivity::activateIndex(const int index) {
     auto resultHandler = [this](const ActivityResult& result, const bool usedWifi) {
       CrossPointSettings::normalizeDependentSettings(SETTINGS);
       SETTINGS.saveToFile();
-      if (usedWifi) restartToSettingsIfRadioLeftOn();
-      needsHalfRefresh = true;
+      if (usedWifi) endRadioLeftOnBySettingAction();
       const auto* menuResult = std::get_if<MenuResult>(&result.data);
       if (menuResult && menuResult->action != -1) {
         auto activity = createActivityForAction(static_cast<SettingAction>(menuResult->action), renderer, mappedInput);
@@ -237,8 +241,7 @@ void SettingsActivity::activateIndex(const int index) {
           startActivityForResult(std::move(activity), [this, nextUsedWifi](const ActivityResult&) {
             CrossPointSettings::normalizeDependentSettings(SETTINGS);
             SETTINGS.saveToFile();
-            if (nextUsedWifi) restartToSettingsIfRadioLeftOn();
-            needsHalfRefresh = true;
+            if (nextUsedWifi) endRadioLeftOnBySettingAction();
           });
         }
       }
@@ -250,7 +253,7 @@ void SettingsActivity::activateIndex(const int index) {
       if (it != submenuData.end()) {
         startActivityForResult(
             std::make_unique<SettingsSubmenuActivity>(renderer, mappedInput, setting.nameId, it->items),
-            [this](const ActivityResult&) { needsHalfRefresh = true; });
+            [](const ActivityResult&) {});
       }
     } else {
       auto activity = createActivityForAction(setting.action, renderer, mappedInput);
@@ -267,6 +270,7 @@ void SettingsActivity::activateIndex(const int index) {
   setting.toggleValue();
   CrossPointSettings::normalizeDependentSettings(SETTINGS);
   SETTINGS.saveToFile();
+  applyUiLookIfChanged(themeBefore, fontSizeBefore);
   // Last use of `setting`: a rebuild replaces the row it refers to.
   rebuildRowsIfShownChanged();
   // Repaint: nothing else will. Every other way this list changes asks for an
@@ -280,6 +284,21 @@ void SettingsActivity::activateIndex(const int index) {
   // Whole-screen rather than the one row on purpose: normalizeDependentSettings()
   // may have changed other rows' values as well.
   requestUpdate();
+}
+
+// Until a change showed only once Settings closed, and on the C3s it still does (HalCapabilities::defersUiLookChange).
+// onExit() applies both everywhere, also for a change the web page or the serial SET made meanwhile. Under the
+// exclusive lock: reload() replaces the theme object, which a render pass in flight is still reading, and the render
+// task drops the plain mutex mid-pass. From PR #855 (trungtypo), which did this for the font size on every board and
+// for the theme on one.
+void SettingsActivity::applyUiLookIfChanged(const uint8_t themeBefore, const uint8_t fontSizeBefore) {
+  if (HalCapabilities::defersUiLookChange()) return;
+  if (SETTINGS.uiFontSize == fontSizeBefore) return;
+  {
+    RenderLock lock{RenderLock::ExclusiveActivityAccess{}};
+    applyUiLook();
+    resetUi();
+  }
 }
 
 void SettingsActivity::materializeListWindow() {
@@ -380,18 +399,7 @@ void SettingsActivity::render(RenderLock&&) {
   publishListWindow();
   drawFooter();
 
-  // Only spend the HALF if enough FAST refreshes have piled up since the last one to have
-  // reintroduced ghosting. needsHalfRefresh is armed on entry AND on returning from every
-  // child activity, so without this gate bouncing in and out of a submenu paid a 2186 ms HALF
-  // per return against a FAST's 435 ms (X3-measured), even when the previous HALF was three
-  // updates ago. Correctness HALFs are armed via setNextDisplayRefreshMode() and bypass this
-  // entirely -- see GfxRenderer::ghostClearingHalfWorthwhile().
-  const bool halfRefresh =
-      renderer.ghostsUnderFastRefresh() && needsHalfRefresh && renderer.ghostClearingHalfWorthwhile();
-  // Cleared whether or not it was spent, i.e. a gated request is DROPPED, not deferred. Deferring
-  // would land the 2.2 s stall a few cursor moves into the screen, which reads as a freeze; on
-  // entry it reads as the screen change it is. The ghosting cost of dropping is marginal because
-  // the gate only fires when a HALF ran within the last few updates.
-  needsHalfRefresh = false;
+  // An owed clean is paid at the first frame after entering, returning from a child or changing tab: the debt decides
+  // (RefreshPolicy.h).
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);
 }

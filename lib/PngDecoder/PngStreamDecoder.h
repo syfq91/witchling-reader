@@ -22,8 +22,9 @@
 // nextRow() returns one source scanline at a time, top to bottom. Callers keep
 // their own scaling/dithering/output loops.
 //
-// Supported: non-interlaced PNG, colour types 0/2/3/4/6, bit depths 1/2/4/8/16,
-// all five scanline filters. Alpha (channel alpha or tRNS) is honoured.
+// Supported: colour types 0/2/3/4/6, bit depths 1/2/4/8/16, all five scanline
+// filters. Alpha (channel alpha or tRNS) is honoured. An Adam7-interlaced image
+// comes out at half its rows: see nextRow().
 class PngStreamDecoder {
  public:
   struct Info {
@@ -31,6 +32,7 @@ class PngStreamDecoder {
     uint32_t height = 0;
     uint8_t bitDepth = 0;
     uint8_t colorType = 0;
+    bool interlaced = false;  // Adam7 (IHDR interlace method 1)
   };
 
   PngStreamDecoder()
@@ -42,32 +44,39 @@ class PngStreamDecoder {
         bytesPerPixel_(0),
         rawRowBytes_(0),
         rowsProduced_(0),
+        interlaced_(false),
+        lastPassReached_(false),
+        lastPassRows_(0),
         currentRow_(nullptr),
         previousRow_(nullptr),
         chunkBytesRemaining_(0),
         idatFinished_(false),
         readBuf_{},
-        palette_{},
+        sampleGray_{},
+        sampleAlpha_{},
+        sampleOut_{},
         paletteSize_(0),
-        paletteAlpha_{},
-        hasPaletteAlpha_(false),
         hasColorKey_(false),
         keyGray_(0),
         keyR_(0),
         keyG_(0),
         keyB_(0),
         started_(false),
-        outOfMemory_(false) {}
+        outOfMemory_(false),
+        readFailed_(false) {}
   ~PngStreamDecoder();
   PngStreamDecoder(const PngStreamDecoder&) = delete;
   PngStreamDecoder& operator=(const PngStreamDecoder&) = delete;
 
   // Parse signature + IHDR + PLTE/tRNS up to the first IDAT and initialise the
-  // inflate stream. Fills `info`. Returns false on a malformed, unsupported
-  // (interlaced) or oversized image, or if buffer allocation fails.
+  // inflate stream. Fills `info`. Returns false on a malformed, unsupported or
+  // oversized image, or if buffer allocation fails.
   bool begin(FsFile& file, Info& info);
   // begin() failed because a buffer could not be allocated: the image may well decode with more memory.
   bool outOfMemory() const { return outOfMemory_; }
+  // A read from the card failed (an error, not the short count of a file that ends) since begin(): begin() or a row
+  // that failed may well succeed next time. Any other failure is the file's: its header or data, the same each try.
+  bool readFailed() const { return readFailed_; }
 
   // The blocks begin() takes for an image with this header, from the scratch arena when it has room for all of them
   // and otherwise from the heap: two scanline buffers of rowBytes, then the inflate ring. The ring is the image's whole
@@ -104,6 +113,12 @@ class PngStreamDecoder {
   //              overlay caller can skip transparent pixels and keep the pixels
   //              underneath. Pass null when you don't need alpha.
   // Returns false when all rows have been produced or on a decode error.
+  //
+  // An interlaced image gives `info.height` rows too, from its last Adam7 pass alone: pass 7 holds the picture's odd
+  // rows (1, 3, 5, ...) whole, and rows 2k and 2k + 1 both come out as row 2k + 1. The even rows are spread over passes
+  // 1-6, which come first in the stream: joining them to pass 7 would mean keeping half the picture until it arrives.
+  // Their bytes are inflated and dropped, so a downscaled picture loses little, but a 1-px horizontal line on an even
+  // row is gone at any scale.
   bool nextRow(uint8_t* grayOut, uint8_t* alphaOut = nullptr);
 
   // Inflate and reverse-filter the next row without converting it to grayscale.
@@ -117,9 +132,13 @@ class PngStreamDecoder {
   // uzlib read callback. InflateReader (hence its uzlib_uncomp) is the first
   // member, so uzlib_uncomp* casts back to PngStreamDecoder*.
   static int idatReadCallback(uzlib_uncomp* uncomp);
+  bool readExactly(void* dst, size_t bytes);  // from file_; an error sets readFailed_
+  bool readBE32(uint32_t& value);
   bool findNextIdatChunk();
-  bool decodeFilteredRow();  // inflate + reverse-filter into currentRow_
-  void finishRow();
+  bool decodeFilteredRow();     // inflate + reverse-filter into currentRow_
+  const uint8_t* advanceRow();  // the next row's reverse-filtered bytes, or null at the end or on an error
+  bool skipToLastPass();        // an interlaced image: inflate and drop passes 1-6
+  void buildSampleTables();
 
   InflateReader reader_;  // MUST be first member (see idatReadCallback)
   FsFile* file_ = nullptr;
@@ -131,6 +150,9 @@ class PngStreamDecoder {
   uint8_t bytesPerPixel_ = 0;  // for the reverse filter (sub-byte depths use 1)
   uint32_t rawRowBytes_ = 0;
   uint32_t rowsProduced_ = 0;
+  bool interlaced_ = false;
+  bool lastPassReached_ = false;  // interlaced: passes 1-6 are behind the inflate stream
+  uint32_t lastPassRows_ = 0;     // interlaced: rows in pass 7, height / 2
 
   uint8_t* currentRow_ = nullptr;
   uint8_t* previousRow_ = nullptr;
@@ -146,10 +168,14 @@ class PngStreamDecoder {
 
   uint8_t readBuf_[2048];  // IDAT feed buffer for uzlib
 
-  uint8_t palette_[256 * 3];
+  // Palette and grayscale images of up to 8 bits a sample: what each sample value stands for, so a row converts with
+  // one table lookup per pixel. The grey (a palette entry's luma), its alpha (tRNS: the palette's alpha, or 0 for
+  // the grayscale colour key; 255 otherwise) and the two composited over white. Palette entries are converted to
+  // grey as PLTE is read: the RGB palette itself is never kept.
+  uint8_t sampleGray_[256];
+  uint8_t sampleAlpha_[256];
+  uint8_t sampleOut_[256];
   int paletteSize_ = 0;
-  uint8_t paletteAlpha_[256];  // tRNS for indexed; 255 (opaque) by default
-  bool hasPaletteAlpha_ = false;
 
   // tRNS colour-key for grayscale / truecolour images.
   bool hasColorKey_ = false;
@@ -158,4 +184,5 @@ class PngStreamDecoder {
 
   bool started_ = false;
   bool outOfMemory_ = false;
+  bool readFailed_ = false;
 };

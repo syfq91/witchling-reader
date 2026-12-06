@@ -252,6 +252,8 @@ unsigned long HalGPIO::getHeldTime() const {
   return samplerRunning_.load(std::memory_order_acquire) ? heldTimeSnapshot_ : inputMgr.getHeldTime();
 }
 
+bool HalGPIO::powerPinPressed() { return digitalRead(InputManager::POWER_BUTTON_PIN) == LOW; }
+
 unsigned long HalGPIO::waitForStablePowerRelease(unsigned long timeoutMs) {
   // Wait until the raw power-button pin reads HIGH (released) for RELEASE_STABLE_MS
   // consecutive milliseconds.  The InputManager debounce (5 ms) is too short for

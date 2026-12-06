@@ -6,6 +6,7 @@
 #include <HalPowerManager.h>
 #include <Logging.h>
 #include <Memory.h>  // makeUniqueNoThrow
+#include <WiFi.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
 
@@ -29,6 +30,7 @@
 #include "home/HomeMenu.h"
 #include "home/HomeMoreActivity.h"
 #include "network/CrossPointWebServerActivity.h"
+#include "network/WifiSessionEnd.h"
 #include "reader/ReaderActivity.h"
 #include "settings/OpdsServerListActivity.h"
 #include "settings/SettingsActivity.h"
@@ -101,6 +103,25 @@ static void logActivityStackState(const char* stage, Activity* currentActivity, 
 static inline void logActivityStackState(const char*, Activity*, size_t) {}
 #endif
 
+// A replace that unwound the stack, such as a global action, can leave the radio up: the Wi-Fi picker leaves it to the
+// screen that opened it, whose session end then never ran (Settings' Wi-Fi actions end theirs in a result handler,
+// endRadioLeftOnBySettingAction(); the clock screens only once their join is done). Ended once every screen has exited,
+// unless the next one takes the radio over (it uses Wi-Fi) or the background sync holds it (the worker turns it off
+// itself). A restart goes where the replace was going: the open book for a reader, otherwise Home.
+static void endWifiSessionLeftUp(const Activity& next) {
+  if (WiFi.getMode() == WIFI_MODE_NULL || next.usesWifi()) return;
+#if CROSSPOINT_KOREADER_AUTOSYNC
+  if (KOReaderSyncWorker::isBusy()) return;
+#endif
+  LOG_INF("ACT", "The screens left the radio up; ending the session");
+  if (wifi_session::end("ACT") == wifi_session::Exit::CarryOn) return;
+  if (next.isReaderActivity()) {
+    silentRestartToReader();
+  } else {
+    silentRestart();
+  }
+}
+
 void ActivityManager::renderTaskTrampoline(void* param) {
   auto* self = static_cast<ActivityManager*>(param);
   self->renderTaskLoop();
@@ -135,7 +156,8 @@ void ActivityManager::renderTaskLoop() {
       renderPassesStarted.fetch_add(1, std::memory_order_relaxed);
       // A Dark Mode change since the last frame (Settings, the web settings, the light drawer) lands on this one.
       applyOutputPolarity();
-      armGhostClearingRefresh();
+      renderer.setRefreshBudgetPages(static_cast<uint8_t>(SETTINGS.getRefreshFrequency()));
+      renderer.countFastRefreshes(true);
       {
         // A screen that draws book text draws its first-sight glyphs in the secondary framebuffer, not on the heap:
         // black-and-white screens all. The reader keeps it for its grayscale passes and pre-renders.
@@ -143,6 +165,7 @@ void ActivityManager::renderTaskLoop() {
         const glyph_miss::LendScope glyphLend(lend ? &lendFramebufferForGlyphs : nullptr);
         currentActivity->render(std::move(lock));
       }
+      renderer.countFastRefreshes(true);
       // Cleared unconditionally on every exit path of render(): the call cannot throw
       // (-fno-exceptions) and every `return` inside it lands here.
       renderPassActive.store(false, std::memory_order_release);
@@ -195,26 +218,14 @@ void ActivityManager::renderTaskLoop() {
   }
 }
 
-// For a panel that ghosts badly under FAST (HalCapabilities::clearsGhostsOnEveryScreen()). Here
-// rather than in the activities because every render() passes through this one point, and arming
-// beats whatever mode it asks for. A screen that paints outside render() has to call this itself.
-//  - The first frame after any activity change gets a HALF. That is entering and leaving alike:
-//    leaving an activity is the first frame of whatever comes next, on a push, pop or replace.
-//  - A non-reader screen gets a HALF every refreshFrequencyPages frames, counted like the reader
-//    counts pages (N-1 FAST, then the HALF), so a list ghosts no more than a book does. The
-//    reader runs that same cadence itself (ReaderUtils), and counting it here too would double it.
-// The override stays armed through a pass that ships nothing, so it lands on the next real frame.
-// It also replaces a FULL a screen asked for, which costs nothing on the panels this is for: their
-// drivers have a single waveform for every mode but FAST (on the T5S3, LgfxEpdDriver's epdModeFor()).
-void ActivityManager::armGhostClearingRefresh() {
-  if (!HalCapabilities::clearsGhostsOnEveryScreen()) return;
-  const uint32_t changes = activityChanges.load(std::memory_order_relaxed);
-  const bool activityChanged = activityChangesRendered.exchange(changes, std::memory_order_relaxed) != changes;
-
-  const int frequency = SETTINGS.getRefreshFrequency();
-  const bool cadenceDue = frequency > 0 && !currentActivity->isReaderActivity() &&
-                          renderer.ghostClearingHalfWorthwhile(static_cast<uint8_t>(frequency - 1));
-  if (activityChanged || cadenceDue) renderer.setNextDisplayRefreshMode(HalDisplay::HALF_REFRESH);
+// Refresh hygiene (RefreshPolicy.h, docs/activity-manager.md "Refresh hygiene"): an activity change is where an owed
+// clean is paid, by the first frame that may pay. Opening an overlay is not one: the sheet is part of the screen it
+// covers, and closing it returns to that screen, which pays. The wake needs no exception: its HALF pays the debt off,
+// and the reader's first frame over the same page then adds one page, below any budget of 2 or more.
+void ActivityManager::noteRefreshCheckpoint() {
+  if (!currentActivity) return;
+  renderer.weighFrames(!currentActivity->isReaderActivity());
+  if (!currentActivity->opensAsOverlay()) renderer.markRefreshCheckpoint();
 }
 
 void ActivityManager::applyOutputPolarity() {
@@ -341,6 +352,7 @@ void ActivityManager::loop() {
           stackActivities.back()->onExit();
           stackActivities.pop_back();
         }
+        endWifiSessionLeftUp(*pendingActivity);
         if (shouldUnloadSdFont) {
           unloadSdFontIfLoaded();
         }
@@ -491,9 +503,9 @@ void ActivityManager::armBookOpenRefresh(const std::string& path) const {
   // The reader's first page diffs against whatever the panel holds -- a list and its covers, the
   // carousel, a menu, the last book's page -- and a FAST diff of a change that size leaves the old
   // screen ghosting through. A HALF clears it. Measured on cached opens: about 0.1 s more on the X3,
-  // where the page's HALF goes through triggerDisplay() without the settle passes a displayBuffer()
-  // HALF takes (a 453 ms waveform against 383 ms FAST); 1.4 s more on the T5S3, and 0.7 s from a
-  // list, which no longer paints the busy indicator first (showBusyIndicator()).
+  // where the page's HALF is the plain `_half` (a 453 ms waveform against 383 ms FAST); 1.4 s more
+  // on the T5S3, and 0.7 s from a list, which no longer paints the busy indicator first
+  // (showBusyIndicator()).
   // Not for a picture: the viewer refreshes it HALF itself, and an armed HALF would go on its
   // loading popup instead.
   if (ReaderActivity::isImageFile(path)) return;
@@ -660,6 +672,12 @@ bool ActivityManager::currentIsReaderActivity() const {
 
 bool ActivityManager::currentMirrorsLeftRight() const { return currentActivity && currentActivity->mirrorsLeftRight(); }
 
+#if CP_TOUCH_UI
+bool ActivityManager::currentKeepsTouchContacts() const {
+  return currentActivity && currentActivity->keepsTouchContacts();
+}
+#endif
+
 bool ActivityManager::skipLoopDelay() const { return currentActivity && currentActivity->skipLoopDelay(); }
 
 void ActivityManager::describeState(std::string& out) const {
@@ -702,8 +720,10 @@ const char* ActivityManager::busyReason(const bool includeBackground) {
   }
   // Between taking its notification and taking the mutex the render task shows none of the above
   // for an instant; CMD:IDLE's quiet window (IdleGate) is long enough to see the pass that follows.
-#if SERIAL_TEST_API
+#if CP_SCREEN_WORK_QUERY
   if (currentActivity && currentActivity->hasPendingScreenWork()) return "render";
+#endif
+#if SERIAL_TEST_API
   if (includeBackground && currentActivity && currentActivity->hasPendingBackgroundWork()) return "background";
 #else
   (void)includeBackground;
@@ -721,13 +741,14 @@ bool ActivityManager::currentTakesButtonAction(const CrossPointSettings::BUTTON_
   return currentActivity && currentActivity->takesButtonAction(action, button);
 }
 
-void ActivityManager::dispatchButtonAction(const CrossPointSettings::BUTTON_ACTION action) {
+void ActivityManager::dispatchButtonAction(const CrossPointSettings::BUTTON_ACTION action,
+                                           const uint8_t pagesTurnedAhead) {
   // A screen other than the reader opts in per button, which this call does not know, so it is
   // let through here and vetted by the callers: main.cpp hands a reader-scoped button action to
   // such a screen only once currentTakesButtonAction() agreed, and the gesture path offers it none
   // outside the reader. Every other screen keeps the no-op onButtonAction().
   if (currentActivity) {
-    currentActivity->onButtonAction(action);
+    currentActivity->onButtonAction(action, pagesTurnedAhead);
   }
 }
 

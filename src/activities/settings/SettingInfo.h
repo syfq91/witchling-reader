@@ -59,7 +59,7 @@ enum class SettingRequires : uint8_t {
   SlideSwitch,
 };
 
-enum class SettingAction {
+enum class SettingAction : uint8_t {
   None,
   RemapFrontButtons,
   ButtonActionsOverview,
@@ -153,6 +153,23 @@ struct SettingInfo {
     enumCountFn = countFn;
     enumLabelFn = labelFn;
     return *this;
+  }
+
+  using OptionValueFn = uint8_t (*)(uint8_t option);
+  using ValueOptionFn = int (*)(uint8_t value);
+  OptionValueFn enumValueOfOptionFn = nullptr;
+  ValueOptionFn enumOptionOfValueFn = nullptr;
+
+  SettingInfo& withOptionValues(const OptionValueFn valueOfOption, const ValueOptionFn optionOfValue) {
+    enumValueOfOptionFn = valueOfOption;
+    enumOptionOfValueFn = optionOfValue;
+    return *this;
+  }
+  [[nodiscard]] uint8_t enumValueOf(const uint8_t option) const {
+    return enumValueOfOptionFn ? enumValueOfOptionFn(option) : option;
+  }
+  [[nodiscard]] int enumOptionOf(const uint8_t value) const {
+    return enumOptionOfValueFn ? enumOptionOfValueFn(value) : static_cast<int>(value);
   }
   SettingAction action = SettingAction::None;
 

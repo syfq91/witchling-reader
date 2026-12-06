@@ -31,7 +31,7 @@
 namespace {
 
 // Ditherer state, mirroring the modes the old PNGdec path supported:
-//   monochromeOutput -> 1-bit Atkinson (reader images)
+//   monochromeOutput -> 1-bit Atkinson (reader images, the sleep screen's 1-bit filters)
 //   else             -> 4-level Bayer (sleep-screen grayscale planes), plus the
 //                       optional error-diffusion ditherers behind the extension flag.
 struct DitherState {
@@ -51,6 +51,8 @@ struct DitherState {
 // companion sink (below) dithers the SAME sample rather than re-deriving it.
 uint8_t ditherGray(DitherState& d, uint8_t gray, int localX, int outX, int outY) {
   if (d.atkinson1Bit) return d.atkinson1Bit->processPixel(gray, localX) ? 3 : 0;
+  // A B/W decode whose Atkinson rows could not be had: still two levels (see applyBayerDither1Bit).
+  if (d.config->monochromeOutput) return applyBayerDither1Bit(gray, outX, outY);
 #ifdef ENABLE_IMAGE_DITHERING_EXTENSION
   if (d.config->useDithering) {
     switch (d.config->ditherMode) {
@@ -122,11 +124,12 @@ constexpr size_t PNG_DECODE_HEAP_FLOOR = 36 * 1024;
 // free.
 constexpr size_t PNG_DECODE_HEAP_FLOOR_WITH_ARENA = 16 * 1024;
 
-// Worst case the arena is asked for on this path, in the order PngStreamDecoder::begin() takes
-// them: two scanline buffers, then the ring (capped at 32 KB). The floors do not look at the
-// image, so budget the same way WARM_PASS_SCRATCH_BYTES does. Asking for the whole worst case is
-// deliberate — a partial fit sends the ring back to the heap, which is the block the floor
-// exists for.
+// Worst case the arena is asked for on this path: the ring (capped at 32 KB), which
+// PngStreamDecoder::begin() takes first, and two scanline buffers of up to 4 KB, as
+// WARM_PASS_SCRATCH_BYTES budgets them. The rows came first once, and a partial fit sent the ring
+// back to the heap, the block the floor exists for. Now only rows can spill (pngDecodeHeapNeed
+// charges wider ones), but the rule stays whole: a large picture beside a section build, whose
+// tail may hold its ring but not this, still waits for the lane after the build, as measured.
 constexpr size_t PNG_ARENA_WORST_CASE_BYTES = 32 * 1024 + 2 * 4096;
 
 size_t pngDecodeHeapFloor() {
@@ -167,17 +170,160 @@ OutputSize outputSizeFor(const int srcWidth, const int srcHeight, const RenderCo
   return out;
 }
 
+// A downscale as an area average: each output pixel is the coverage-weighted mean of the source pixels under its
+// footprint, as the JPEG converter's (JpegToFramebufferConverter, areaContribution). Taking one source pixel per output
+// pixel, as this converter did, dropped every source row and column the sample grid stepped over: at 0.7, 25 of 86
+// one-pixel lines of a diagram vanished (image decoder review 2026-11-30, C6).
+//
+// PNG rows arrive whole and in order, so the average streams, height first: one accumulator per SOURCE column holds the
+// output row in progress, each source row added with its share of the row's height (8.8). The source row that finishes
+// the output row walks the columns once, handing each source pixel's sum to the output columns its width falls in --
+// all of a column's, or a partial first or last one's (8.8). A source row straddling two output rows finishes the first
+// and starts the second: a downscale lets one source row or column reach no more than two.
+//
+// Height first because it is the cheap way round here: a row's add is one multiply-add a source pixel, and the work per
+// output column comes once an output row instead of once a source row. Summing every source row across the output
+// columns cost a 900x600 line drawing 270-310 ms on the X3, as much as its whole decode had taken without the average.
+//
+// Footprints are 16.16 source coordinates. Under MAX_INV per axis a pixel's weight stays under 4096 * 4096 and its
+// sum, at most 255 times that plus half of it for the rounding, within uint32: larger reductions keep the nearest
+// pixel.
+class PngAreaRows {
+ public:
+  static constexpr int32_t ONE = 1 << 16;
+  static constexpr int32_t MAX_INV = 16 << 16;
+
+  // Whether this resize is a downscale the average covers. A row's footprints are worked in 32 bits: under 65536
+  // source columns its 16.16 end fits.
+  static bool covers(const int srcWidth, const int srcHeight, const int dstWidth, const int dstHeight) {
+    if (dstWidth > srcWidth || dstHeight > srcHeight || (dstWidth == srcWidth && dstHeight == srcHeight)) return false;
+    if (srcWidth >= 65536) return false;
+    return (static_cast<int64_t>(srcWidth) << 16) / dstWidth < MAX_INV &&
+           (static_cast<int64_t>(srcHeight) << 16) / dstHeight < MAX_INV;
+  }
+
+  // False without the heap for its two rows (4 bytes a source column, 1 an output column): the decode keeps the nearest
+  // pixel then.
+  bool begin(const int srcWidth, const int srcHeight, const int dstWidth, const int dstHeight) {
+    srcWidth_ = srcWidth;
+    srcHeight_ = srcHeight;
+    dstWidth_ = dstWidth;
+    dstHeight_ = dstHeight;
+    invX_ = static_cast<int32_t>((static_cast<int64_t>(srcWidth) << 16) / dstWidth);
+    invY_ = static_cast<int32_t>((static_cast<int64_t>(srcHeight) << 16) / dstHeight);
+    acc_ = makeUniqueNoThrow<uint32_t[]>(static_cast<size_t>(srcWidth));
+    row_ = makeUniqueNoThrow<uint8_t[]>(static_cast<size_t>(dstWidth));
+    if (!acc_ || !row_) return false;
+    memset(acc_.get(), 0, static_cast<size_t>(srcWidth) * sizeof(uint32_t));
+    return true;
+  }
+
+  // Output row `dstY` (each in turn, from 0) into row(): source rows are pulled from `next` (it fills a gray row of
+  // srcWidth, false on a decode error) until the row is complete. False on a decode error.
+  template <typename Next>
+  bool produce(const int dstY, Next&& next, uint8_t* gray) {
+    while (done_ <= dstY) {
+      if (srcY_ >= srcHeight_ || !next(gray)) return false;
+      addSourceRow(gray);
+      ++srcY_;
+      if ((srcY_ & 31) == 0) HalSystem::feedWatchdog();
+    }
+    return true;
+  }
+
+  const uint8_t* row() const { return row_.get(); }
+
+ private:
+  // The source row srcY_ in `gray`: its share of output row done_ (and of done_ + 1 where it straddles them). Finishes
+  // row done_ into row_ when the source row reaches the row's end.
+  void addSourceRow(const uint8_t* gray) {
+    const int64_t top = static_cast<int64_t>(srcY_) << 16;
+    const int64_t bottom = top + ONE;
+    const int64_t rowTop = static_cast<int64_t>(done_) * invY_;
+    const int64_t rowEnd = rowTop + invY_;
+    const uint32_t shareHere = static_cast<uint32_t>(std::min(bottom, rowEnd) - std::max(top, rowTop)) >> 8;
+    const bool finishes = bottom >= rowEnd;
+    const bool straddles = bottom > rowEnd && done_ + 1 < dstHeight_;
+    const uint32_t shareNext = straddles ? static_cast<uint32_t>(bottom - rowEnd) >> 8 : 0;
+    const uint32_t rowShares = rowShares_ + shareHere;
+
+    uint32_t* acc = acc_.get();
+    const int width = srcWidth_;
+    if (!finishes) {
+      for (int x = 0; x < width; ++x) acc[x] += shareHere * gray[x];
+      rowShares_ = rowShares;
+      return;
+    }
+    // Across the source columns, each pixel's sum (its height done) to the output column its width falls in, a pixel
+    // straddling two output columns to both: 16.16 positions in 32 bits (covers() keeps them under 65536 columns).
+    uint8_t* out = row_.get();
+    const uint32_t inv = static_cast<uint32_t>(invX_);
+    uint32_t columnEnd = inv;  // where output column d ends
+    uint32_t sum = 0;          // output column d so far: weighted sums, and its width's weights
+    uint32_t columnShares = 0;
+    int d = 0;
+    int x = 0;
+    for (; x < width && d < dstWidth_; ++x) {
+      const uint32_t total = acc[x] + shareHere * gray[x];
+      acc[x] = shareNext * gray[x];
+      const uint32_t left = static_cast<uint32_t>(x) << 16;
+      const uint32_t right = left + ONE;
+      if (right < columnEnd) {
+        sum += total << 8;
+        columnShares += 256;
+        continue;
+      }
+      // The pixel ends output column d: its share of it, then the column out, then the rest of it to column d + 1.
+      const uint32_t here = (columnEnd - left) >> 8;
+      sum += here * total;
+      columnShares += here;
+      const uint32_t weight = columnShares * rowShares;
+      // A footprint every weight of which truncated to zero (no real picture has one): the pixel under its end.
+      out[d] = weight > 0 ? static_cast<uint8_t>((sum + weight / 2) / weight) : gray[x];
+      ++d;
+      const uint32_t next = (right - columnEnd) >> 8;
+      sum = next * total;
+      columnShares = next;
+      columnEnd += inv;
+    }
+    // The source columns past the last output column's end (the 16.16 scale truncated): no output column takes them,
+    // but their carry into the next row is reset like the others'.
+    for (; x < width; ++x) acc[x] = shareNext * gray[x];
+    ++done_;
+    rowShares_ = shareNext;
+  }
+
+  int srcWidth_ = 0, srcHeight_ = 0, dstWidth_ = 0, dstHeight_ = 0;
+  int32_t invX_ = ONE, invY_ = ONE;
+  std::unique_ptr<uint32_t[]> acc_;
+  std::unique_ptr<uint8_t[]> row_;
+  int srcY_ = 0;            // the next source row
+  int done_ = 0;            // output rows finished so far
+  uint32_t rowShares_ = 0;  // height shares (8.8) the output row in progress has from its source rows so far
+};
+
 // Free heap a decode of an image with this header must find before it starts, drawn as `config` asks.
 size_t pngDecodeHeapNeed(const PngStreamDecoder::Info& info, const RenderConfig& config) {
   const size_t worstCase = pngDecodeHeapFloor();
   const PngStreamDecoder::Scratch scratch = PngStreamDecoder::scratchFor(info);
-  // A header begin() will refuse, or a ring that fills the window: the worst case, unchanged.
-  if (scratch.rowBytes == 0 || scratch.wholeWindow) return worstCase;
+  // A header begin() will refuse: the worst case, unchanged.
+  if (scratch.rowBytes == 0) return worstCase;
 
-  // begin()'s scanline buffers and ring, all from the arena when it has room for the three (with the alignment padding
-  // before the second and third), else all from the heap.
-  const size_t blocks = 2 * scratch.rowBytes + scratch.ringBytes;
-  const size_t heapBlocks = image_scratch::canServe(blocks + 2 * alignof(std::max_align_t)) ? 0 : blocks;
+  // Where begin() puts them: the ring in the arena when it has room, then both scanline buffers in what is left of it
+  // (with the alignment padding before each), else on the heap.
+  constexpr size_t PAD = alignof(std::max_align_t);
+  const size_t rows = 2 * scratch.rowBytes;
+  const bool ringInArena = image_scratch::canServe(scratch.ringBytes);
+  const bool rowsInArena = image_scratch::canServe((ringInArena ? scratch.ringBytes + PAD : 0) + rows + PAD);
+
+  // A ring that fills the window is gated by the floors, as it always was. They were measured with rows of up to 4 KB
+  // beside the ring in the arena (PNG_ARENA_WORST_CASE_BYTES) or, without one, of up to 2 KB each beside it on the
+  // heap: wider rows that must come from the heap are charged on top.
+  if (scratch.wholeWindow) {
+    if (worstCase == PNG_DECODE_HEAP_FLOOR_WITH_ARENA) return rowsInArena ? worstCase : worstCase + rows;
+    return worstCase + (rows > 4096 ? rows - 4096 : 0);
+  }
+  const size_t heapBlocks = (ringInArena ? 0 : scratch.ringBytes) + (rowsInArena ? 0 : rows);
 
   // The rest, as decodeOpenFile() takes it: the decoder object, one source row, and for each 2-bit rendition (the
   // primary, and the companion when one is asked for) at most one ditherer of three error rows and a cache band.
@@ -194,8 +340,9 @@ size_t pngDecodeHeapNeed(const PngStreamDecoder::Info& info, const RenderConfig&
 
 // The header of the PNG at the file's read position, which is put back: the gate reads it before the decoder exists.
 bool peekHeader(FsFile& file, PngStreamDecoder::Info& info) {
-  // Signature, IHDR's length and type, width and height (what getDimensionsFromBuffer checks), bit depth, colour type.
-  uint8_t header[26];
+  // Signature, IHDR's length and type, width and height (what getDimensionsFromBuffer checks), bit depth, colour type,
+  // compression and filter method, interlace method: an interlaced stream is longer, and the ring is sized by it.
+  uint8_t header[29];
   const size_t start = file.position();
   const int n = file.read(header, sizeof(header));
   if (!file.seekSet(start)) return false;
@@ -208,6 +355,7 @@ bool peekHeader(FsFile& file, PngStreamDecoder::Info& info) {
   info.height = static_cast<uint32_t>(dims.height);
   info.bitDepth = header[24];
   info.colorType = header[25];
+  info.interlaced = header[28] != 0;
   return true;
 }
 
@@ -348,13 +496,24 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
     LOG_ERR("PNG", "Failed to open PNG: %s", imagePath.c_str());
     return false;
   }
-  const bool ok = decodeOpenFile(file, imagePath, renderer, config);
+  const Outcome outcome = decode(file, imagePath, renderer, config);
   file.close();
-  return ok;
+  if (outcome != Outcome::FileFault) return outcome == Outcome::Drawn;
+  // The file's fault: the same on every try, so the reader remembers it (ImageBlock::render) and draws this frame on
+  // later passes instead of decoding it again. It used to return a plain failure, as for a lack of memory: a blank
+  // box, decoded again on every pass over the page (image decoder review 2026-11-30, follow-up to C8).
+  image_scratch::noteDecodeFailed();
+  return framedGap(renderer, config);
 }
 
 bool PngToFramebufferConverter::decodeOpenFile(FsFile& file, const std::string& label, GfxRenderer& renderer,
                                                const RenderConfig& config) {
+  return decode(file, label, renderer, config) == Outcome::Drawn;
+}
+
+PngToFramebufferConverter::Outcome PngToFramebufferConverter::decode(FsFile& file, const std::string& label,
+                                                                     GfxRenderer& renderer,
+                                                                     const RenderConfig& config) {
   LOG_TRC("PNG", "Decoding PNG: %s", label.c_str());
   const std::string& imagePath = label;  // logging only; the stream is the caller's
 
@@ -363,21 +522,24 @@ bool PngToFramebufferConverter::decodeOpenFile(FsFile& file, const std::string& 
   if (freeHeap < need) {
     LOG_ERR("PNG", "Not enough heap for PNG decode (%u free, need %u)", (unsigned)freeHeap, (unsigned)need);
     image_scratch::noteHeapShort();
-    return false;
+    return Outcome::Retry;
   }
 
   auto decoder = std::unique_ptr<PngStreamDecoder>(new (std::nothrow) PngStreamDecoder());
   if (!decoder) {
     LOG_ERR("PNG", "Failed to allocate PNG decoder");
     image_scratch::noteHeapShort();
-    return false;
+    return Outcome::Retry;
   }
   decoder->setScratchArena(image_scratch::get());
   PngStreamDecoder::Info info;
   if (!decoder->begin(file, info)) {
     LOG_ERR("PNG", "Failed to start PNG decode: %s", imagePath.c_str());
-    if (decoder->outOfMemory()) image_scratch::noteHeapShort();
-    return false;
+    if (decoder->outOfMemory()) {
+      image_scratch::noteHeapShort();
+      return Outcome::Retry;
+    }
+    return decoder->readFailed() ? Outcome::Retry : Outcome::FileFault;
   }
 
   const int srcWidth = static_cast<int>(info.width);
@@ -402,7 +564,7 @@ bool PngToFramebufferConverter::decodeOpenFile(FsFile& file, const std::string& 
   if (!grayLine) {
     LOG_ERR("PNG", "Failed to allocate gray line buffer");
     image_scratch::noteHeapShort();
-    return false;
+    return Outcome::Retry;
   }
 
   DitherState dither;
@@ -454,6 +616,15 @@ bool PngToFramebufferConverter::decodeOpenFile(FsFile& file, const std::string& 
   DirectPixelWriter pw;
   pw.init(renderer);
 
+  // A downscale averages its source pixels (PngAreaRows); an upscale, a 1:1 decode and a reduction past 16 keep the
+  // nearest one, as does a heap without the average's two rows.
+  PngAreaRows area;
+  const bool averaging = PngAreaRows::covers(srcWidth, srcHeight, dstWidth, dstHeight) &&
+                         area.begin(srcWidth, srcHeight, dstWidth, dstHeight);
+  if (!averaging && PngAreaRows::covers(srcWidth, srcHeight, dstWidth, dstHeight)) {
+    LOG_DBG("PNG", "No heap for the %d-column area average; nearest pixel instead", dstWidth);
+  }
+
   // The decode's whole working set is in place here (the rows below allocate nothing): what it took of the free heap
   // it started from, against its gate. Its low point is the difference.
   const size_t freeDuring = ESP.getFreeHeap();
@@ -474,21 +645,30 @@ bool PngToFramebufferConverter::decodeOpenFile(FsFile& file, const std::string& 
     const int outY = config.y + dstY;
     if (outY >= screenHeight) break;
 
-    const int wantSrcY = (int)((int64_t)dstY * srcHeight / dstHeight);
-    while (decodedSrcY < wantSrcY) {
-      // Only the row about to be drawn needs its pixels. The ones a downscale collapses still
-      // have to be inflated — DEFLATE is sequential — but not converted.
-      const bool needPixels = (decodedSrcY + 1 == wantSrcY);
-      if (!(needPixels ? decoder->nextRow(grayLine.get()) : decoder->skipRow())) {
-        LOG_ERR("PNG", "Decode failed at row %d", decodedSrcY + 1);
+    if (averaging) {
+      // Every source row under this output row, each converted: all of them count.
+      if (!area.produce(dstY, [&](uint8_t* gray) { return decoder->nextRow(gray); }, grayLine.get())) {
+        LOG_ERR("PNG", "Decode failed before output row %d", dstY);
         ok = false;
         break;
       }
-      decodedSrcY++;
-      // Feed the WDT periodically: a large image can take seconds to inflate.
-      if ((decodedSrcY & 31) == 0) HalSystem::feedWatchdog();
+    } else {
+      const int wantSrcY = (int)((int64_t)dstY * srcHeight / dstHeight);
+      while (decodedSrcY < wantSrcY) {
+        // Only the row about to be drawn needs its pixels. The ones a downscale collapses still
+        // have to be inflated — DEFLATE is sequential — but not converted.
+        const bool needPixels = (decodedSrcY + 1 == wantSrcY);
+        if (!(needPixels ? decoder->nextRow(grayLine.get()) : decoder->skipRow())) {
+          LOG_ERR("PNG", "Decode failed at row %d", decodedSrcY + 1);
+          ok = false;
+          break;
+        }
+        decodedSrcY++;
+        // Feed the WDT periodically: a large image can take seconds to inflate.
+        if ((decodedSrcY & 31) == 0) HalSystem::feedWatchdog();
+      }
+      if (!ok) break;
     }
-    if (!ok) break;
 
     pw.beginRow(outY);
     if (gray8Out) config.gray8->beginRow(outY);
@@ -518,7 +698,9 @@ bool PngToFramebufferConverter::decodeOpenFile(FsFile& file, const std::string& 
       }
     }
 
-    // Bresenham-style horizontal scaling: advance srcX by srcWidth/dstWidth per dst column.
+    // Bresenham-style horizontal scaling: advance srcX by srcWidth/dstWidth per dst column (the nearest pixel; an
+    // averaged row is already at the output's width).
+    const uint8_t* averaged = averaging ? area.row() : nullptr;
     int srcX = 0;
     int error = 0;
     for (int dstX = 0; dstX < dstWidth; dstX++) {
@@ -526,7 +708,7 @@ bool PngToFramebufferConverter::decodeOpenFile(FsFile& file, const std::string& 
       // Level-correct once, then hand the SAME sample to both ditherers: the two renditions must
       // differ only in dither, never in the tone they were dithered from. Identity when the
       // caller supplied no points (every reader image; only the sleep screen supplies any).
-      const uint8_t gray = adaptive_tone::apply(config.adaptiveTone, grayLine[srcX]);
+      const uint8_t gray = adaptive_tone::apply(config.adaptiveTone, averaged ? averaged[dstX] : grayLine[srcX]);
       if (gray8Out) {
         // The tone-mapped sample IS the output; the panel quantises it later at its
         // own depth. No ditherer runs, so unlike the branch below there is no
@@ -570,10 +752,11 @@ bool PngToFramebufferConverter::decodeOpenFile(FsFile& file, const std::string& 
     }
   }
 
+  if (!ok) return decoder->readFailed() ? Outcome::Retry : Outcome::FileFault;
   LOG_DBG("PNG", "PNG decoding complete - render time: %lu ms%s, heap: took %u of %u free, gate %u",
           millis() - decodeStart, companion.caching ? " (both variants)" : "", (unsigned)heapTaken, (unsigned)freeHeap,
           (unsigned)need);
-  return ok;
+  return Outcome::Drawn;
 }
 
 bool PngToFramebufferConverter::supportsFormat(const std::string& extension) {

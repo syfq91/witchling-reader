@@ -81,3 +81,5 @@ void restartToSettingsIfRadioLeftOn() {
   delay(30);
   silentRestartToSettings();
 }
+
+void endRadioLeftOnBySettingAction() { restartToSettingsIfRadioLeftOn(); }

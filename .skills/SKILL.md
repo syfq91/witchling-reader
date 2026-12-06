@@ -22,9 +22,14 @@ figure or device behaviour in a comment, doc or PR text is taken as fact by the 
 | LilyGo T5S3 | `lilygo_t5s3` | `lilygo_gh_release`, `lilygo_gh_release_rc` | ESP32-S3 | 8 MB | 960×540, LovyanGFX | yes | SPI |
 | Murphy M3 | `murphy` | `murphy_gh_release`, `murphy_gh_release_rc` | ESP32-S3 | 8 MB | 416×240 UC8253 | CHSC6x | SDMMC |
 | Onyx BOOX Picco | `picco` (`picco_stock` uploads onto Onyx's partition table) | `picco_gh_release`, `picco_gh_release_rc` | ESP32-S3 | 8 MB | 800×480 SSD1677/SSD2677 | TMA525C | SDMMC |
+| Xteink X4 Classic (experimental) | `x4c` | `x4c_gh_release`, `x4c_gh_release_rc` | ESP32-S3 | 8 MB | 800×480 SSD1677/UC8179/UC8279 | no | SDMMC |
+| Seeed reTerminal Sticky (experimental) | `sticky` | `sticky_gh_release`, `sticky_gh_release_rc` | ESP32-S3 | 8 MB | 800×480 SSD1677 | GT911 | SPI, shares the bus with the panel |
+| EEGO Reader A4 (experimental) | `eego_a4` | `eego_a4_gh_release`, `eego_a4_gh_release_rc` | ESP32-S3 | 8 MB | 768×552 UC8279C | GSLX680 | SPI |
 
-CI builds `default`, `x4pro`, `lilygo_t5s3`, `murphy` and `picco`. Build all five for any change that is
-not plainly board-neutral. The Picco runs under our `partitions.csv` or Onyx's stock table (one app slot, no
+CI builds `default`, `x4pro`, `lilygo_t5s3`, `murphy` and `picco`, and the experimental `x4c`, `sticky` and
+`eego_a4`. Build the five supported ones for any change that is not plainly board-neutral, and the experimental
+three when it touches board, input or power code. Experimental boards are built and published but have never run
+here: `docs/contributing/board-support.md`, "Experimental boards". The Picco runs under our `partitions.csv` or Onyx's stock table (one app slot, no
 self-update): `docs/contributing/board-support.md`, "Onyx BOOX Picco". Board notes: `docs/contributing/board-support.md`.
 
 **Design for the X3's heap, then use the S3s' PSRAM.** The C3 boards are the binding constraint: about
@@ -137,6 +142,10 @@ The `hal-and-abstractions` skill has the rules and a checklist. In short:
 - SD access goes through `Storage` / `HalFile`. `FsFile` is an alias of `HalFile` outside the HAL. Never
   use SdFat, `SDCardManager`, `EInkDisplay` or `InputManager` directly outside `lib/hal`. A `HalFile`
   closes in its destructor. `close()` on a handle that was never opened asserts.
+- `HalStorage` keeps the last `/.crosspoint/<folder>` it found open and finds paths inside it from there
+  (`HeldFolder`, `lib/hal/HalStorage.cpp`): finding a book folder among hundreds took up to 24 ms a lookup on
+  the X3. Inside `HalStorage.cpp`, anything that removes or moves such a folder, or makes something in it from the
+  root, drops the held one first; a new card call there goes through the `card*` helpers.
 - To replace a file, use `FileReplace::replace()` (`lib/FsHelpers/FileReplace.h`). It never leaves the
   card with neither copy. When firmware code moves or renames a book, call `BookRelocation`
   (`src/BookRelocation.h`), or the book loses its cache, position and bookmarks.
@@ -197,7 +206,8 @@ Formats: `docs/file-formats.md`, `docs/sidecar-files.md`.
   the serial `GET`/`SET`. `JsonSettingsIO` saves each keyed row in `settings.json`, enums as numbers,
   and loads the row's default when the key is missing. Append new enum values; never renumber. The
   button and gesture actions are the exception: stored by name (`src/ButtonActionNames.h`), so a new
-  action goes anywhere above the board-gated block and needs only a name there.
+  action goes anywhere in the enum, with a name there and a line in `src/ButtonActionOptions.h` (its label and what
+  the board needs for it).
 
 ## Generated files
 
