@@ -33,6 +33,7 @@
 #include "network/OpdsProgressionSync.h"
 #include "util/ListGrammar.h"
 #include "util/OpdsFilename.h"
+#include "util/OpdsLoginScope.h"
 #include "util/StringUtils.h"
 #include "util/UrlUtils.h"
 
@@ -861,6 +862,40 @@ void OpdsBookBrowserActivity::afterUiRender() {
   GUI.drawSideButtonHints(renderer, hints.side.up, hints.side.down);
 }
 
+crosspoint::TlsPolicy OpdsBookBrowserActivity::catalogTlsPolicy() const {
+  // A catalog without a login is public: its feeds, covers and books carry nothing secret, so a
+  // certificate the curated roots cannot verify is passed (and logged) rather than the catalog
+  // left unreachable. One with a username or a password is always verified; HttpDownloader checks
+  // the credentials again (crosspoint::planTls()). The user's skip setting reaches both alike.
+  return server.username.empty() && server.password.empty() ? HttpDownloader::TlsPolicy::VerifiedThenUnverified
+                                                            : HttpDownloader::TlsPolicy::Verified;
+}
+
+OpdsBookBrowserActivity::CatalogLogin OpdsBookBrowserActivity::loginFor(const std::string& url) const {
+  // A feed's links may name any host (a CDN, a mirror, a feed someone else wrote), and the login is
+  // the catalog's: it goes only to the origin of the catalog's own URL.
+  if (OpdsLoginScope::reaches(server.url, url)) {
+    return {server.username, server.password};
+  }
+  if (!server.username.empty() || !server.password.empty()) {
+    LOG_DBG("OPDS", "Not the catalog's origin, sent without its login: %s", url.c_str());
+  }
+  return {};
+}
+
+void OpdsBookBrowserActivity::drawFormatNotice() const {
+  // On top of the frame this render composed, which its own displayBuffer() then ships: neither
+  // ship here nor re-seed from the displayed frame (see PopupShip::Caller).
+  if (formatNotice)
+    GUI.drawPopup(renderer, tr(STR_FORMAT_NOT_SUPPORTED), /*overlayDisplayedFrame=*/false, PopupShip::Caller);
+}
+
+void OpdsBookBrowserActivity::dismissFormatNotice() {
+  formatNotice = false;
+  buttonEvents.drain();  // the rest of that press (a list hears Up/Down under two names)
+  requestUpdate();
+}
+
 void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
   if (server.url.empty()) {
     state = BrowserState::ERROR;
@@ -919,11 +954,12 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
 
   {
     OpdsParserStream stream{parser};
-    const HttpDownloader::DownloadError fetchErr =
-        HttpDownloader::fetchUrl(url, stream, server.username, server.password);
-    if (fetchErr != HttpDownloader::OK) {
+    const CatalogLogin login = loginFor(url);
+    const HttpDownloader::DownloadError fetched =
+        HttpDownloader::fetchUrl(url, stream, login.username, login.password, catalogTlsPolicy());
+    if (fetched != HttpDownloader::OK) {
       state = BrowserState::ERROR;
-      errorMessage = fetchErr == HttpDownloader::AUTH_ERROR ? tr(STR_AUTH_FAILED) : tr(STR_FETCH_FEED_FAILED);
+      errorMessage = fetched == HttpDownloader::AUTH_ERROR ? tr(STR_AUTH_FAILED) : tr(STR_FETCH_FEED_FAILED);
       requestUpdate();
       return;
     }
@@ -1057,6 +1093,7 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book, const OpdsAcqu
   LOG_DBG("OPDS", "Downloading: %s -> %s", downloadUrl.c_str(), filename.c_str());
 
   uint32_t lastProgressUpdateMs = 0;
+  const CatalogLogin login = loginFor(downloadUrl);
   const auto result = HttpDownloader::downloadToFile(
       downloadUrl, filename,
       [this, &lastProgressUpdateMs](const unsigned int downloaded, const unsigned int total) {
@@ -1070,7 +1107,10 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book, const OpdsAcqu
         }
         return !mappedInput.wasPressed(MappedInputManager::Button::Back);
       },
-      server.username, server.password);
+      login.username, login.password, catalogTlsPolicy());
+  // The download read Back by level to abort. Drop the events it left behind, or that same press
+  // would reach the catalog afterwards as an event and leave the feed.
+  buttonEvents.drain();
 
   if (result == HttpDownloader::OK) {
     FsFile downloadedFile;
@@ -1119,6 +1159,7 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book, const OpdsAcqu
         requestUpdate(true);
 
         uint32_t lastCoverProgressMs = 0;
+        const CatalogLogin coverLogin = loginFor(coverUrl);
         const auto coverDlResult = HttpDownloader::downloadToFile(
             coverUrl, sidecarPath,
             [this, &lastCoverProgressMs](const unsigned int downloaded, const unsigned int total) {
@@ -1132,7 +1173,8 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book, const OpdsAcqu
               }
               return !mappedInput.wasPressed(MappedInputManager::Button::Back);
             },
-            server.username, server.password);
+            coverLogin.username, coverLogin.password, catalogTlsPolicy());
+        buttonEvents.drain();
         if (coverDlResult != HttpDownloader::OK) {
           LOG_ERR("OPDS", "Failed to download cover from %s (err %d)", coverUrl.c_str(), (int)coverDlResult);
           Storage.remove(sidecarPath.c_str());
@@ -1251,8 +1293,9 @@ void OpdsBookBrowserActivity::fetchCoverForEntry(const OpdsEntry& entry) {
       (entry.imageHref.rfind("http", 0) == 0) ? entry.imageHref : UrlUtils::buildUrl(server.url, entry.imageHref);
   LOG_DBG("OPDS", "Fetching cover: %s", coverUrl.c_str());
 
-  if (HttpDownloader::downloadToFile(coverUrl, "/.tmp_opds_cover.jpg", nullptr, server.username, server.password) !=
-      HttpDownloader::OK) {
+  const CatalogLogin login = loginFor(coverUrl);
+  if (HttpDownloader::downloadToFile(coverUrl, "/.tmp_opds_cover.jpg", nullptr, login.username, login.password,
+                                     catalogTlsPolicy()) != HttpDownloader::OK) {
     LOG_DBG("OPDS", "Cover download failed");
     return;
   }

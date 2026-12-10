@@ -24,7 +24,6 @@ class CrossPointSettings {
 
   void applyDeviceButtonDefaults();
 
-
  public:
   // Delete copy constructor and assignment
   CrossPointSettings(const CrossPointSettings&) = delete;
@@ -318,6 +317,12 @@ class CrossPointSettings {
     IMAGE_RENDERING_COUNT
   };
 
+  // Text Anti-Aliasing (activities/settings/TextAntiAliasingOption.h). Stored by number: a new value goes last. Off and
+  // Fast keep the 0 and 1 of the switch the setting was, so an install that had it on gets Fast, the default. Fast puts
+  // a text page and its grey up in one refresh where the panel can (one grey level), Two-Pass shows the page and then
+  // its grey (two levels); on any other panel both are the board's anti-aliasing.
+  enum TEXT_ANTI_ALIASING { TEXT_AA_OFF = 0, TEXT_AA_FAST = 1, TEXT_AA_TWO_PASS = 2, TEXT_AA_COUNT };
+
   // File browser sort mode (per-session, not persisted)
   enum FILE_SORT_MODE { SORT_BY_NAME = 0, SORT_BY_DATE = 1, SORT_BY_SIZE = 2, SORT_BY_TYPE = 3, FILE_SORT_MODE_COUNT };
 
@@ -344,7 +349,6 @@ class CrossPointSettings {
   // The tilt that turns pages: a twist about the text's vertical axis (right edge away or toward), or a flip about
   // its horizontal one (top edge away or toward). TiltRate::Axis in the same order.
   enum TILT_AXIS { TILT_AXIS_SIDEWAYS = 0, TILT_AXIS_FORWARD_BACK = 1, TILT_AXIS_COUNT };
-
 
   // Text darkness for AA glyph rendering (forwarded to GfxRenderer::setTextDarkness)
   enum TEXT_DARKNESS {
@@ -397,13 +401,10 @@ class CrossPointSettings {
   // The interval Auto Turn last ran at, in seconds: where its picker opens. The reader starts it from the menu.
   uint8_t autoTurnSeconds = 30;
 #if defined(FREEINK_DEVICE_MURPHY) && FREEINK_DEVICE_MURPHY && !FREEINK_MURPHY_GRAY
-  uint8_t textAntiAliasing = 0;  // the panel has no gray: the pass would only cost time
+  uint8_t textAntiAliasing = TEXT_AA_OFF;  // the panel has no gray: the pass would only cost time
 #else
-  uint8_t textAntiAliasing = 1;
+  uint8_t textAntiAliasing = TEXT_AA_FAST;
 #endif
-  // Where the panel offers it, a text page and its grays go up in one refresh instead of the B/W page
-  // and then the gray pass: no second flicker, at the price of one gray level instead of two.
-  uint8_t onePassTextAa = 0;
   // Text darkness (0 = normal, 1 = dark, 2 = extra dark). Default 1 preserves
   // historical AA rendering (both grayscale shades drawn in the MSB pass).
   uint8_t textDarkness = DARKNESS_DARK;
@@ -539,7 +540,6 @@ class CrossPointSettings {
   uint8_t tiltNegativeAction = TILT_ACT_PREV_PAGE;
   // The reader turns to the way the device is held (boards with an IMU).
   uint8_t autoRotate = 0;
-
 
   // Tracks button-action enum ordering and board-specific keymap defaults.
   // 1: BTN_BACK inserted before the board-gated block. Older settings keep
@@ -725,7 +725,6 @@ class CrossPointSettings {
   void saveStartupToNvs() const;
 
   static void validateFrontButtonMapping(CrossPointSettings& settings);
-
 
   // True for an action only the reader can carry out. Such an action must NOT be
   // consumed on another screen: doing so would swallow the input and shadow that

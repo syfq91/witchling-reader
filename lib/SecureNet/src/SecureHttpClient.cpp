@@ -74,7 +74,16 @@ std::string escapedForRequestLine(const std::string& path) {
   return out;
 }
 
+bool (*cancelCheck)() = nullptr;  // setCancelCheck()
+
 }  // namespace
+
+void SecureHttpClient::setCancelCheck(bool (*check)()) { cancelCheck = check; }
+
+bool SecureHttpClient::cancelRequested() {
+  if (!_cancelled && cancelCheck != nullptr && cancelCheck()) _cancelled = true;
+  return _cancelled;
+}
 
 // splitUrl() reads the URL, as the plugin allowlists do, so this connects to the host they judged.
 // It takes only the bytes of a host name into the host, which goes on the Host line as it stands
@@ -122,6 +131,12 @@ bool SecureHttpClient::sameCredentialOrigin(const Url& scope, const Url& hop) {
   if (!equalsIgnoreCaseAscii(scope.host, hop.host)) return false;
   if (scope.scheme == hop.scheme) return scope.port == hop.port;
   return !scope.https() && hop.https() && scope.port == 80 && hop.port == 443;
+}
+
+bool SecureHttpClient::sameCredentialOrigin(const std::string& scopeUrl, const std::string& url) {
+  Url scope;
+  Url target;
+  return parseUrl(scopeUrl, scope) && parseUrl(url, target) && sameCredentialOrigin(scope, target);
 }
 
 bool SecureHttpClient::credentialsFollow(Url& scope, const Url& hop, int index) const {
@@ -182,7 +197,13 @@ bool SecureHttpClient::ensureConnected(const Url& u, const bool sendsCredentials
     _secure.setAllowInsecureFallback(hop.fallbackOnVerifyError);
     _secure.setAllowCertificateDateErrors(_allowCertificateDateErrors);
     _secure.setTimeout(_timeoutMs / 1000);
+    _secure.setCancelCheck(cancelCheck);
     if (!_secure.connect(u.host.c_str(), u.port)) {
+      if (_secure.lastConnectCancelled()) {
+        _cancelled = true;
+        LOG_INF("HTTP", "https connect cancelled: %s:%u", u.host.c_str(), u.port);
+        return false;
+      }
       LOG_ERR("HTTP", "https connect failed: %s:%u", u.host.c_str(), u.port);
       return false;
     }
@@ -208,6 +229,10 @@ bool SecureHttpClient::ensureConnected(const Url& u, const bool sendsCredentials
 bool SecureHttpClient::open(const std::string& url) {
   Url u;
   if (!parseUrl(url, u)) return false;
+  // A connect, which the check cannot interrupt, is not begun for a caller that is already cancelled. A new request
+  // begins here, as in transact(): an earlier request's cancel does not carry over.
+  _cancelled = false;
+  if (cancelRequested()) return false;
   // Whether the request that follows sends the credentials here is not known yet: assume it does.
   return ensureConnected(u, holdsCredentials());
 }
@@ -274,14 +299,21 @@ int SecureHttpClient::transact(const char* method, const Url& u, const uint8_t* 
                                ResponseMeta& meta) {
   _trace = RequestTrace{};
   _trace.startMs = millis();
+  _cancelled = false;
   for (int attempt = 0; attempt < 2; ++attempt) {
+    // Before a connect, which the check cannot interrupt: a redirect's next hop, the retry below, a cancelled caller.
+    if (cancelRequested()) {
+      logRequestTrace(method, u, ERR_ABORTED);
+      return ERR_ABORTED;
+    }
     const bool reusing = connectionMatches(u);
     _trace.reusedConnection = reusing;
     _trace.attempts = static_cast<uint8_t>(attempt + 1);
     const uint32_t connectStartMs = millis();
     if (!ensureConnected(u, credentials && holdsCredentials())) {
-      logRequestTrace(method, u, ERR_CONNECT);
-      return ERR_CONNECT;
+      const int rc = _cancelled ? ERR_ABORTED : ERR_CONNECT;  // a handshake the check cancelled
+      logRequestTrace(method, u, rc);
+      return rc;
     }
     _trace.connectMs = millis() - connectStartMs;
     if (!sendRequest(method, u, body, bodyLen, credentials)) {
@@ -292,6 +324,10 @@ int SecureHttpClient::transact(const char* method, const Url& u, const uint8_t* 
     }
     if (!readHeaders(meta)) {
       close();
+      if (_cancelled) {
+        logRequestTrace(method, u, ERR_ABORTED);
+        return ERR_ABORTED;
+      }
       if (reusing && attempt == 0) continue;
       logRequestTrace(method, u, ERR_TIMEOUT);
       return ERR_TIMEOUT;
@@ -330,6 +366,7 @@ SecureHttpClient::LineRead SecureHttpClient::readLine(std::string& line, uint32_
       line += static_cast<char>(ch);
     }
     if (!_client->connected() && _client->available() == 0) return LineRead::Failed;
+    if (cancelRequested()) return LineRead::Failed;
     ++_trace.readPolls;
     delay(2);
   }
@@ -418,7 +455,7 @@ int SecureHttpClient::readBody(const BodySink& sink, const ProgressFn& progress,
     std::string line;
     for (;;) {
       // A cut size line could read as another size, even as the last chunk's 0.
-      if (readLine(line, millis() + _timeoutMs) != LineRead::Complete) return ERR_TRUNCATED;
+      if (readLine(line, millis() + _timeoutMs) != LineRead::Complete) return _cancelled ? ERR_ABORTED : ERR_TRUNCATED;
       const size_t semi = line.find(';');
       const std::string sizeText = semi == std::string::npos ? line : line.substr(0, semi);
       char* parseEnd = nullptr;
@@ -440,6 +477,7 @@ int SecureHttpClient::readBody(const BodySink& sink, const ProgressFn& progress,
         if (n == 0) {  // WANT_READ: no full TLS record decrypted yet
           if (!_client->connected() && _client->available() == 0) return ERR_TRUNCATED;
           if (static_cast<int32_t>(millis() - idleDeadline) >= 0) return ERR_TIMEOUT;
+          if (cancelRequested()) return ERR_ABORTED;
           // Only sleep when the transport is truly empty; if TCP bytes are
           // buffered, wolfSSL just needs another read to assemble the record.
           if (_client->available() == 0) delay(2);
@@ -461,6 +499,7 @@ int SecureHttpClient::readBody(const BodySink& sink, const ProgressFn& progress,
       if (n == 0) {
         if (!_client->connected() && _client->available() == 0) return ERR_TRUNCATED;
         if (static_cast<int32_t>(millis() - idleDeadline) >= 0) return ERR_TIMEOUT;
+        if (cancelRequested()) return ERR_ABORTED;
         if (_client->available() == 0) delay(2);
         continue;
       }
@@ -481,6 +520,7 @@ int SecureHttpClient::readBody(const BodySink& sink, const ProgressFn& progress,
     if (n == 0) {
       if (!_client->connected() && _client->available() == 0) return 0;  // clean end
       if (static_cast<int32_t>(millis() - idleDeadline) >= 0) return ERR_TIMEOUT;
+      if (cancelRequested()) return ERR_ABORTED;
       if (_client->available() == 0) delay(2);
       continue;
     }
@@ -529,7 +569,9 @@ int SecureHttpClient::get(const std::string& url, const BodySink& sink, const Pr
       // Undrained body bytes would poison the kept-alive socket: the next
       // request would parse the leftovers as its status line.
       close();
-      return rc;
+      // A drop or a cut line seen before any wait asked the check: with a cancel pending it is a cancel, which no
+      // caller retries (a range download would reconnect, a full handshake).
+      return cancelRequested() ? ERR_ABORTED : rc;
     }
     // A close-delimited body (no framing) ends WITH the connection; never keep it.
     if (!meta.keepAlive || (meta.contentLength < 0 && !meta.chunked)) close();
@@ -603,7 +645,7 @@ int SecureHttpClient::request(const char* method, const std::string& url, const 
       // Undrained body bytes would poison the kept-alive socket: the next
       // request would parse the leftovers as its status line.
       close();
-      return rc;
+      return cancelRequested() ? ERR_ABORTED : rc;  // see get()
     }
     // A close-delimited body (no framing) ends WITH the connection; never keep it.
     if (!meta.keepAlive || (meta.contentLength < 0 && !meta.chunked)) close();

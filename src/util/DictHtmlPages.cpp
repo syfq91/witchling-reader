@@ -59,8 +59,8 @@ bool heapAllowsStyledRetain() {
 
 }  // namespace
 
-bool buildDictionaryHtmlPages(GfxRenderer& renderer, const std::string& definition, const int fontId,
-                              const uint16_t viewportWidth, const uint16_t viewportHeight,
+bool buildDictionaryHtmlPages(GfxRenderer& renderer, const std::string& definition, const DefinitionMarkup markup,
+                              const int fontId, const uint16_t viewportWidth, const uint16_t viewportHeight,
                               const LanguageHyphenator* hyphenator, std::vector<std::unique_ptr<Page>>& pagesOut) {
   pagesOut.clear();
   if (definition.empty()) return false;
@@ -106,9 +106,8 @@ bool buildDictionaryHtmlPages(GfxRenderer& renderer, const std::string& definiti
     auto parser = makeUniqueNoThrow<ChapterHtmlSlimParser>(
         nullptr, renderer, fontId,
         TextScale::fromRaw(static_cast<uint32_t>(SETTINGS.getReaderLineCompression() * 1048576.0F)),
-        SETTINGS.extraParagraphSpacing != 0,
-        SETTINGS.paragraphAlignment, viewportWidth, viewportHeight, SETTINGS.hyphenationEnabled != 0,
-        SETTINGS.fontSizeNormalization != 0, /*bionicReadingEnabled=*/false,
+        SETTINGS.extraParagraphSpacing != 0, SETTINGS.paragraphAlignment, viewportWidth, viewportHeight,
+        SETTINGS.hyphenationEnabled != 0, SETTINGS.fontSizeNormalization != 0, /*bionicReadingEnabled=*/false,
         // Always true: past a limit the pages are dropped here, and the parse is left to finish.
         [&pagesOut, &resourceLimitHit, &retainedElements, &limitReason](std::unique_ptr<Page> page) {
           if (resourceLimitHit) return true;
@@ -156,7 +155,8 @@ bool buildDictionaryHtmlPages(GfxRenderer& renderer, const std::string& definiti
     // Normalize straight into the parser. A rejected write means the XML parser
     // has already failed, so this stops at the first bad byte rather than
     // pushing the rest of the fragment through a dead parser.
-    const bool streamed = normalizeDictionaryHtml(definition, *parser);
+    const bool streamed = markup == DefinitionMarkup::Html ? normalizeDictionaryHtml(definition, *parser)
+                                                           : writePlainTextAsXhtml(definition, *parser);
     // finalize() regardless: it is what flushes the last page and tears the SAX
     // state down, and it reports a document that ended mid-element.
     parsed = parser->finalize() && streamed && parser->streamSucceeded();

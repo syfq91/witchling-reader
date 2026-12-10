@@ -14,7 +14,7 @@ The cause, established by reading and on the device (X3, master CI build, 2026-1
 
 - **Every FAST leaves residue on the X3.** The waveform bytes have not changed since community-sdk. The gray lab
   measured that a pixel leaving black reaches about 86 against 94-98 for white held, 10-12 points short
-  (`tools/murphy-gray-lab/README.md`, "The Xteink X3"). Driving it longer gains 1.5 points, and a second drive about 2.
+  (`tools/camera-lab/README.md`, "The Xteink X3"). Driving it longer gains 1.5 points, and a second drive about 2.
 - **X3 menus are almost never cleaned:**
   - Home never asks for a clean.
   - Settings asks, but `ghostClearingHalfWorthwhile()` drops the request below 4 FASTs (`37d44fe94`).
@@ -247,6 +247,14 @@ the request is armed, stays wherever a request is still armed.
 - **The clean on the page after pictures** (`halfRefreshFlashesBlack()`, off by default on the Picco). It is a
   user-visible setting with its own reason. It becomes a Clean intent, and its board-name check becomes a driver
   trait in the last PR.
+- **A picture leaving the glass (added 2026-12-05, user decision).** The debt assumes residue that builds up over pages,
+  which fits text. A picture is one dark shape, and a single FAST off it leaves a copy you can see: the user's X3 showed
+  Home's cover on Settings with the debt at 10.6 of 20 pages (the Home frame had weighed one page, decision 5). A
+  `_half` at that change, forced with Refresh Frequency 1, left nothing. So a checkpoint frame (6.2 items 1 and 2) is
+  also a clean when a picture on the glass is not drawn over again by a picture of the frame about to ship
+  (`refresh::PictureTrail`, one union box in panel pixels for the frame and one for the glass since the last clean).
+  It follows the page-after-pictures setting above, not Refresh Frequency. Nothing pays mid-list, so a carousel or
+  a grid of covers keeps moving with FAST; Home drawing its covers again (an overlay closing) does not pay.
 - **The Murphy's default Refresh Frequency of 5** (`CrossPointSettings.h`). It is a default, not a rule, and the
   Murphy is the panel that ghosts worst. My call: keep it.
 

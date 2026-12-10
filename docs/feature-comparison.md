@@ -19,6 +19,12 @@ sees and does on the device.
 > release builds follow after a soak), checked against crosspoint-reader develop `dd86a5ec1`.
 > **Updated 2026-11-29** for keys taught to a Bluetooth remote and Bluetooth remotes on the X3 and X4 (Witch Reader
 > development builds), checked against crosspoint-reader develop `22ac5b74e`.
+> **Updated 2026-11-30**: Bluetooth page-turn remotes are in Witch Reader's release builds on every board, after the runs
+> on the X3 and the X4. The CrossPoint column was not checked again.
+> **Updated 2026-12-07** for TrueType glyphs fitted to the pixel grid (Witch Reader's stem fitter, not yet in a
+> release), checked against crosspoint-reader develop `66873570c`.
+> **Updated 2026-12-08**: the stem fitter also fits Arabic, Devanagari, Bengali and Burmese. The CrossPoint column was
+> not checked again.
 
 ## At a glance
 
@@ -37,8 +43,7 @@ X3, the X4 and the X4 Pro and as fast on the BOOX Picco, and on all four shows t
 out before sooner; CrossPoint reopens chapters a little sooner on the X4 and the Picco, and after such an open its
 screen settles sooner on the X3, the X4 and the Picco ([measured](#measured-speed-and-memory)).
 
-**CrossPoint is ahead on** highlights and clippings, Bluetooth page-turn remotes (in Witch Reader's release builds),
-library
+**CrossPoint is ahead on** highlights and clippings, library
 loans (LCP) and OPDS 2 catalogs, plugins on the device, indexed title and author search, word and
 character spacing, file rename and multi-delete on the device, 34 interface languages. It runs on five
 boards Witch Reader does not support: the Xteink X4 Classic, Seeed reTerminal Sticky, M5Stack PaperMono,
@@ -74,7 +79,7 @@ Each section ends with a "Both have" line for features the two firmwares share.
 | Progressive JPEG | ✅ full resolution | ⚠️ 1/8 resolution |
 | GIF images | ✅ including interlaced | ⚠️ interlaced GIFs show a placeholder |
 | Large images | ✅ placeholder until Confirm; a tall image continues on the next page | ⚠️ shrunk to one page; a Placeholder mode for all images |
-| Anti-aliasing | ✅ on/off, one-pass AA on most boards, 4 text darkness levels | ✅ on/off |
+| Anti-aliasing | ✅ off, Fast (one refresh, the default on most boards) or Two-Pass, 4 text darkness levels | ✅ on/off |
 | Guide dots between words | ✅ | ❌ |
 | Markdown (`.md`) | ✅ headings, lists, tables, code, rules, TOC | ❌ shown as plain text |
 
@@ -156,7 +161,7 @@ and TXT books, a configurable status bar, a Quick Resume sleep screen.
 | --- | :---: | :---: |
 | Button actions | ✅ short, double and long press on every button, from one list of actions | ⚠️ front-button remap, a few long-press and Power choices |
 | Touch on the reading page | ✅ every zone and gesture assignable; pinch, rotate, corner holds | ✅ tap or swipe page turns, tap links, hold to select text |
-| Bluetooth page-turn remotes | ⚠️ development builds for now; on the X3/X4 in a book and on its settings screen | ✅ on the X3/X4 only inside a book |
+| Bluetooth page-turn remotes | ✅ every board; on the X3/X4 in a book and on its settings screen | ✅ on the X3/X4 only inside a book |
 | Bluetooth: what a remote's keys do | ✅ they press Page Forward and Page Back, so button actions, holds and reading statistics apply; a key swap for a remote that turns the wrong way; keys taught per remote press Page Forward or Back (short or long), Confirm or Back | ⚠️ their own path: up to 8 learned buttons per remote (pages, chapters, menu, clipping); its turns are not in the reading statistics (#4348) |
 | Bluetooth: switching it on | ✅ Settings, or any button or gesture bound to Toggle Bluetooth Remote (which opens the pairing search when no remote is paired) | ✅ Settings, the reader menu, the quick-settings panel |
 | Bluetooth: reconnecting | ✅ whichever paired remote wakes first | ⚠️ only the one chosen remote |
@@ -223,6 +228,7 @@ Transfer over the serial cable.
 | Feature | Witch Reader C3 | Witch Reader S3 | CrossPoint C3 | CrossPoint S3 |
 | --- | :---: | :---: | :---: | :---: |
 | TrueType and OpenType fonts | ✅ glyph store in flash | ✅ | ❌ `.cpfont` only | ✅ |
+| TrueType glyphs fitted to the pixel grid (hinting) | ✅ own stem fitter, 8 KB; Arabic, Devanagari, Bengali and Burmese by their own lines; not yet the other eight Indic scripts | ✅ | — | ✅ FreeType's auto-hinter |
 | Publisher Fonts (the book's own fonts) | ✅ | ✅ | ❌ | ❌ |
 | Shaping: Arabic script, 10 Indic scripts, Burmese | ✅ | ✅ | ⚠️ Arabic presentation forms only | ⚠️ Arabic presentation forms only |
 | Bidi (Hebrew, Arabic, mixed lines) | ✅ | ✅ | ⚠️ as on S3 | ⚠️ 52.6% of book lines right |
@@ -244,7 +250,7 @@ Transfer over the serial cable.
 | USB Transfer over the serial cable | ✅ | ❌ USB Drive instead | ❌ | ❌ |
 | Clock | ⚠️ X3 chip; X4 software clock, uses more battery | ✅ chip on all three | ⚠️ X3 only | ✅ boards with a clock chip |
 | KOReader sync in the background | ⚠️ on closing a book only | ✅ also on wake, sleep, while reading | ❌ manual | ❌ manual |
-| Bluetooth page-turn remotes | ⚠️ development builds for now; in a book and on its settings screen, away for about 10 s when a chapter is laid out or a book reopened, text without anti-aliasing while on | ⚠️ development builds for now; linked through background KOReader syncs, off on Wi-Fi screens | ⚠️ in a book only, paused while a chapter indexes | ✅ |
+| Bluetooth page-turn remotes | ⚠️ in a book and on its settings screen; away while a new chapter is laid out and for a few seconds after (9 s from the turn on the X3), text without anti-aliasing while on, off while Wi-Fi is on | ✅ linked through background KOReader syncs, off on Wi-Fi screens | ⚠️ in a book only, paused while a chapter indexes | ✅ |
 | Highlights and clippings | ❌ | ❌ | ⚠️ 256 per book | ✅ 1,024 per book |
 | Cover Grid home theme | ✅ cover themes on both | ✅ | ❌ needs PSRAM | ✅ |
 | Font area in flash | ⚠️ 3.0 MB (384 KB hold hyphenation) | ✅ 3.4 MB | — | — |
@@ -370,8 +376,8 @@ no longer waits for that double (`ButtonEventManager::shortGoesAheadOfDouble()`)
 | Free internal heap in the reader at rest | 173 KB | 165 KB |
 | Lowest free internal heap since boot | 150 KB | 127 KB |
 
-Both firmwares draw AA in two passes on the Picco by default; Witch Reader's One-Pass Anti-Aliasing is a setting
-there, and CrossPoint has no one-pass path for this panel. The two turn pages alike, with or without AA. After an open
+Both firmwares drew AA in two passes on the Picco by default when this was measured; Witch Reader's Fast
+anti-aliasing (one pass, the default since 2.56) is a choice there, and CrossPoint has no one-pass path for this panel. The two turn pages alike, with or without AA. After an open
 without a cache Witch Reader shows the page sooner, completes it with its AA sooner and has the whole chapter laid out
 a second sooner: it adds the AA to the page while the rest of the chapter is laid out. CrossPoint shows the page once
 part of the chapter is laid out, adds the AA, and lays out the rest while the page is up. CrossPoint turns into the

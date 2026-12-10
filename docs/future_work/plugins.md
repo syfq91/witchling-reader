@@ -4,10 +4,11 @@ Status: upstream's web and device plugins run here as far as the owner's decisio
 per-plugin host approval (#797), the Plugin Hub on the Plugins page, marked by compatibility (#807), `device.json`
 catalogs in the browser (#809), their sign-in, XML (WebDAV) catalogs and plugin-named files (#814), `device.json`-only
 plugins in our catalog (#824), a failed `/api/fetch` naming the server's answer (#827), dot folders listed by path
-(#828), `api.crypto` for the Hub's `protected-content` (#857) and the device events, step 1 (#861). What runs and how is
-in [sd-plugins.md](../sd-plugins.md). The decisions: hosts are approved per plugin on the Plugins page, `device.json`
-catalogs run in the browser and never on the reader, events run on all boards, and the Hub's plugins are offered
-(fetched at install, never copied here: the Hub and sd-plugins have no license).
+(#828), `api.crypto` for the Hub's `protected-content` (#857) and the device events, step 1 (#861), with a sleep join
+that gives up on a missing network, backs off after 3 failures and merges queued `sleep.enter` events. What runs and
+how is in [sd-plugins.md](../sd-plugins.md). The decisions: hosts are approved per plugin on the Plugins page,
+`device.json` catalogs run in the browser and never on the reader, events run on all boards, and the Hub's plugins are
+offered (fetched at install, never copied here: the Hub and sd-plugins have no license).
 
 ## Open
 

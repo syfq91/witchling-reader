@@ -1,4 +1,136 @@
-# Murphy M3 gray lab
+# Camera lab
+
+A fixed camera over a stand that takes each board in turn, and the scripts that measure what its panel
+shows: gray levels, the ghost a change leaves behind, and how a refresh plays out frame by frame.
+
+| Script | What it does | Boards |
+| --- | --- | --- |
+| `cam.py` | the camera: locked capture, where the panel lies, levels per region | all |
+| `aim.py` | a live picture in the browser for placing a board and focusing: sharpness per ninth, the saved outline | all |
+| `film.py` | films a refresh and times it | all, development builds |
+| `ui_ghost.py` | the ghost a Settings list's selection bar leaves | all, development builds |
+| `x4lab.py` | the long-hold gray test, through the reader's `CMD:LAB` | X4 |
+| `lab.py`, `src/` | gray tests on a firmware of their own, for UC8253 panels | Murphy M3, X3 |
+
+`LAB_BOARD` names the board on the stand: `murphy` when unset, `x3`, `x4`, `x4pro` or `picco`. Each sits
+in its own place, so each keeps its own camera calibration and shots under `~/.local/state/camera-lab/`.
+`LAB_PORT` is its serial port and `LAB_EXPOSURE` the camera's exposure; `MURPHY_PORT` and
+`MURPHY_EXPOSURE`, their names from when the lab served the Murphy alone, still work.
+
+## Camera
+
+`cam.py` drives a fixed USB webcam, with exposure, white balance and gain locked. `cam.py calibrate`
+finds the panel from the marks `lab.py marks` draws (`x4lab.py marks` on the X4), so the panel can sit
+at any rotation. Levels are measured per region against the same region in the `baseline-white` and
+`baseline-black` shots, so glare and uneven light cancel: 0 % is black, 100 % is white, on a scale close
+to perceived lightness.
+
+```sh
+./cam.py sweep                  # choose an exposure, then LAB_EXPOSURE=<value> if not 1000
+./lab.py white;  ./cam.py shot baseline-white
+./lab.py black;  ./cam.py shot baseline-black
+./lab.py marks;  ./cam.py shot marks;  ./cam.py calibrate
+./cam.py bands <shot> --count 8 --width 200
+./cam.py fine <shot>
+```
+
+A webcam at this distance gives about 2.25 camera pixels per panel pixel. That is plenty for levels
+and for the mean of a fine pattern, but it cannot judge text: that needs eyes.
+
+The global-shutter camera (OV9281, mono, raw 1280×800, on the stand since 2026-11-14) is recognised by
+its name. Its exposure jumps between plateaus, so it stays at 900 and `sweep` steps the gain instead
+(`CAM_GAIN`, 128 by default). Its lens is wide: on the X4 Pro the four-mark fit was up to 8 panel pixels
+off between the marks, more than a band's inset. After `calibrate`, draw the driver's grid and fit the
+lens (`./x4prolab.py grid; ./cam.py shot grid; ./cam.py mesh`; `x4prolab.py` is on the lab branch
+`feat/x4pro-onepass-lab`, as the UC8179 lab hook it drives is not on master); checked halfway between the grid squares,
+the mesh was at most 1.3 panel pixels off. A new `calibrate` drops the mesh. At 0.78 camera pixels per
+X4 Pro panel pixel it reads region levels, not single pixels.
+
+The 20MP U3 camera (colour, raw 5120×3840 at 7.5 fps, on the stand since 2026-11-16) is recognised by its
+name too. Its lens is focused by hand: the focus control does nothing. It runs at exposure 3300 (near
+the top, which the frame time caps at about 3500) and gain 255; `sweep` steps the exposure. On the X4 Pro
+it samples 3.9 camera pixels per panel pixel, so rectified shots keep 4 (`SCALE`), but the lens blurs a
+panel edge over 2.2-2.6 panel pixels (10-90 %) everywhere on the panel and at every capture size: it
+resolves 2-pixel patterns, not 1-pixel ones. The mesh was at most 0.94 panel pixels off halfway between
+grid squares (median 0.62). Mechanically it held within 0.2 camera pixels over nine minutes.
+
+The room's light is now the weak point. Sun through the window raised it about fivefold in a few minutes
+(2026-11-16): the white page clipped at 3300, and the black page read 165 instead of 24, because the
+glossy front mirrors the room. Shade the stand or shoot at night, and take the baselines right before a
+run. The reader also repaints its page over a lab frame when the battery percentage or the clock minute
+changes (it did ~50 s after a draw while charging), so shoot right after each draw, and run long watches
+from a screen that does not repaint.
+
+### Aiming the camera
+
+`LAB_BOARD=<board> ./aim.py --lock` serves a live picture on http://127.0.0.1:8770/ while the stand is moved or the
+lens ring turned: a centre cross, lines at the thirds, the panel's outline from the board's last `film.py calibrate`
+at this size, and in each ninth of the frame its sharpness now and the best since **Reset best**. Turn the ring until
+the ninths over the panel peak, with text on the screen. It reads the camera directly, so it works where the desktop's
+camera app does not find the camera; Ctrl-C frees it for the other scripts.
+
+### Filming a refresh
+
+A still shows where the panel ends up, not how it got there: a flash, a two-step drive, ghost text fading.
+`film.py` keeps every camera frame for a few seconds and sends a device command once the camera is rolling,
+so the change is filmed from its start and timed from the moment the command left the host:
+
+```sh
+./film.py calibrate --port "$LAB_PORT" --card 325,85,1130,115   # once per setup and film size
+./film.py record turn --port "$LAB_PORT" --command BTN:RIGHT --seconds 2
+./film.py report turn --turn 90   # when the panel started and stopped changing, and how far it flashed
+```
+
+`calibrate` has the device draw a white frame and then `cam.py`'s corner marks with `CMD:LAB:DRAW:FULL`
+(any panel, development builds), films both at the film size, and finds the panel and which way it is
+turned: the orientation mark beside the first corner tells a turned or mirrored panel apart, and where
+the four corners put it checks the fit. `--card` is the box around the reference card's gray ramp, from
+step 1's outer edge to step 10's, in frame pixels; the steps used are those that read clearly darker
+than the one before, at most 1-9 (step 10 prints no darker than 9). It writes
+`films/calibration-<W>x<H>.json` and a `-check.png` with the panel outline, its x (red) and y (blue)
+from the (0,0) corner and the card's sample boxes: look at it before trusting a report. Then it goes
+Home (`--restore`).
+
+With a calibration at the film's size, `report` measures the panel inside its outline, gives each
+frame's mean on the card's lightness scale through that frame's own ramp (room light that changes
+during the film or between films cancels), and draws the sheet straightened, turned by `--turn` from
+the panel's own orientation. It warns when the panel's edge has lost its contrast against the bezel
+since the calibration, which a device moved on the stand does. Without a calibration, or with
+`--no-calibration`, it finds the panel from the change: of the blocks of pixels that changed, the one
+whose change came in one burst, so a hand moving beside the stand is left out.
+
+Frame times are the camera driver's own timestamps, on the clock `time.monotonic()` reads. `report`
+times each frame's progress from the old picture to the new one, with thresholds from the frames at
+rest before the command. It prints when the change reached 10, 50 and 90 %, how far the panel flashed
+darker or lighter than both ends, and the device's lines from the film (`Wait complete: ...`), and
+writes a contact sheet with one contrast stretch for every tile. The analysis follows eink-bench's
+`turn.py` by Justin Mitchell (<https://github.com/itsthisjustin/eink-bench>).
+
+The 20MP U3 streams MJPEG at 30 fps only in its 16:9 sizes, which are the middle of its 4:3 sensor:
+at 1920×1080 the card's ramp is off the top of the frame. Films are 1600×1200 at 27.5 fps by default,
+which keeps it (36 ms a frame). At exposure 3300 a film frame is about a quarter as bright as a still:
+on 2026-12-07 the card's lightest step read 46 and the X4 Pro's text page only 14, so a glyph changes
+by a few levels. The camera sends one frame, pauses about 1.5 s, then streams; `record` drops that
+first frame.
+
+The X4 Pro on the stand, 2026-12-07, a development build in a book (UC8179). The first three films
+are 1920×1080 at 30 fps without a calibration; the last two 1600×1200 at 27.5 fps, calibrated, with
+the card:
+
+| Film | 10 % | 50 % | 90 % | Flash | Device |
+|---|---|---|---|---|---|
+| Page turn (`BTN:RIGHT`) | 546 ms | 608 ms | 731 ms | none: a crossfade | `8179_text_DRF (530 ms)` ended at 1008 ms |
+| Page turn, again | 557 ms | 618 ms | 750 ms | none | the same |
+| Book to Home (`BTN:BACK`) | 696 ms | 1254 ms | 1477 ms | 10 levels below both ends, dark from 690 to 1220 ms | `8179_DRF (1493 ms)` ended at 2046 ms |
+| Page turn, calibrated | 556 ms | 622 ms | 759 ms | none; L 61 before, 63 after | `8179_text_DRF (530 ms)` ended at 1011 ms |
+| Book to Home, calibrated | 654 ms | 1221 ms | 1597 ms | L 63 to 23, then 57 | `8179_DRF (1494 ms)` ended at 2047 ms |
+
+The page turn shows nothing in the last 200 ms of its waveform. Going Home first drives the new screen
+inverted, light lines on dark, from about 690 to 1230 ms, passes a flat gray at 1270 ms, then develops
+the screen; its last few percent creep in until the waveform ends. The straightened sheet with one
+contrast stretch showed the inverted picture, which the uncalibrated film had read as a dark panel.
+
+## The UC8253 gray lab: Murphy M3
 
 A standalone firmware and host script for finding out whether the Murphy M3 panel can show usable
 gray. It replaces the reader on the device while a test runs and shares no code with it.
@@ -6,7 +138,7 @@ gray. It replaces the reader on the device while a test runs and shares no code 
 The Murphy firmware reports no gray today (`HalCapabilities::panelShowsGray()`). That rests on there
 being no OEM gray table, not on a test of the panel. This lab is the test.
 
-## Why it does not simply run the bench recipe
+### Why it does not simply run the bench recipe
 
 These points come from the UC8253c datasheet, the Good Display sample and the
 [Murphy findings](https://github.com/crosspoint-reader/Murphy/blob/main/m3/findings/display_driver.md):
@@ -18,7 +150,7 @@ These points come from the UC8253c datasheet, the Good Display sample and the
 - Its `W` recovery sent `0x00`, which selects LUT 24, and its B/W bank ends that LUT on black.
   White is `0xFF`, in production and in the vendor's clear screen.
 
-## Rules for the one Murphy we have
+### Rules for the one Murphy we have
 
 The firmware refuses what breaks these (`src/LabRules.h`), and the host tests prove it:
 
@@ -34,19 +166,19 @@ before anything else. Everything from Test 2 on nets to zero by construction.
 Bench at 20-30 °C, and never leave a run unattended. **Stop** on a BUSY timeout, on an image still
 visible after two `white` runs, or if white looks darker than it did before the session.
 
-## Setup
+### Setup
 
 ```sh
-export MURPHY_PORT=/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_90:70:69:F8:0C:68-if00
+export LAB_PORT=/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_90:70:69:F8:0C:68-if00
 ESPTOOL="$HOME/.platformio/penv/bin/python $HOME/.platformio/packages/tool-esptoolpy/esptool.py"
 
 # Back up the whole flash first. It takes a few minutes.
-$ESPTOOL --chip esp32s3 --port "$MURPHY_PORT" --baud 921600 read-flash 0 0x1000000 \
+$ESPTOOL --chip esp32s3 --port "$LAB_PORT" --baud 921600 read-flash 0 0x1000000 \
   ~/.local/state/witchhunt-device-backups/murphy-$(date +%Y%m%d-%H%M%S)-flash.bin
 
 # Flash the lab. Same partition table as the reader, and the SD card is not touched.
-cd tools/murphy-gray-lab
-~/.platformio/penv/bin/pio run -t upload --upload-port "$MURPHY_PORT"
+cd tools/camera-lab
+~/.platformio/penv/bin/pio run -t upload --upload-port "$LAB_PORT"
 ```
 
 To put the reader back, run `pio run -e murphy -t upload` from the repo root, or write the backup
@@ -54,25 +186,6 @@ back with `$ESPTOOL ... write-flash 0 <file>`.
 
 `bash test/run.sh` runs the host tests. They build this firmware for the PC with a simulated
 controller behind the bus, so they prove what goes over the wire and nothing about the panel.
-
-## Camera
-
-`cam.py` drives a fixed USB webcam, with exposure, white balance and gain locked. `cam.py calibrate`
-finds the panel from `lab.py marks`, so the panel can sit at any rotation. Levels are measured per
-region against the same region in the `baseline-white` and `baseline-black` shots, so glare and uneven
-light cancel: 0 % is black, 100 % is white, on a scale close to perceived lightness.
-
-```sh
-./cam.py sweep                  # choose an exposure, then MURPHY_EXPOSURE=<value> if not 1000
-./lab.py white;  ./cam.py shot baseline-white
-./lab.py black;  ./cam.py shot baseline-black
-./lab.py marks;  ./cam.py shot marks;  ./cam.py calibrate
-./cam.py bands <shot> --count 8 --width 200
-./cam.py fine <shot>
-```
-
-A webcam at this distance gives about 2.25 camera pixels per panel pixel. That is plenty for levels
-and for the mean of a fine pattern, but it cannot judge text: that needs eyes.
 
 ## The tests
 
@@ -85,7 +198,7 @@ is worth running.
 ./lab.py info
 ```
 
-Reads the revision and dumps the OTP to `~/.local/state/murphy-gray-lab/`. `CHIP_REV` is fixed at
+Reads the revision and dumps the OTP to `~/.local/state/camera-lab/`. `CHIP_REV` is fixed at
 0x09, which proves the read timing before any OTP data is believed. The OTP holds the factory VCOM,
 rails and waveforms for 17 temperature ranges. An SDK comment says UC8253 has no 0xA2 read while the
 UC8253c datasheet lists one, so an empty dump is a possible answer, and the tests go on without it.
@@ -191,8 +304,8 @@ for four phases), `0x11` after each plane, power on before the refresh and its t
 the X3's full bank with both planes alike, so only WW and BB fire. The read paths stay Murphy-only.
 
 ```sh
-export LAB_BOARD=x3 MURPHY_PORT=/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_70:AF:09:5F:8A:84-if00
-cd tools/murphy-gray-lab && ~/.platformio/penv/bin/pio run -e x3_gray_lab   # then flash it to the idle slot
+export LAB_BOARD=x3 LAB_PORT=/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_70:AF:09:5F:8A:84-if00
+cd tools/camera-lab && ~/.platformio/penv/bin/pio run -e x3_gray_lab   # then flash it to the idle slot
 ./lab.py t0            # which plane code selects which LUT
 ./lab.py t2 white; ./lab.py t2 black
 ./lab.py t9 --gray 3 --swing 12 --again --from-onepass
@@ -295,7 +408,7 @@ through `CMD:LAB` (both RAM planes from rectangles, an external LUT built from t
 one-pass runs). Rows: black VSH1 17 and white VSL 24 as shipped, a VSH1 2 nudge or rest as the stay row.
 
 ```sh
-LAB_BOARD=x4 MURPHY_PORT=<X4 port> ./x4lab.py white|black|marks    # cam.py baselines and calibration
+LAB_BOARD=x4 LAB_PORT=<X4 port> ./x4lab.py white|black|marks    # cam.py baselines and calibration
 ./x4lab.py t11 --stay nudge; ./x4lab.py t11-cancel --stay nudge
 ```
 
@@ -398,6 +511,7 @@ black driven repeatedly lifts several points less than the Test 2 table says.
 white through FAST beside a strip that never changes, and `./cam.py strip` reports the difference.
 `--settled` draws the black with a full refresh first, which is what UI black is, and `--dwell` leaves
 it up. Check `./cam.py still baseline-white <shot>` after each run: a bumped camera reads as a result.
+`still` reports how far the scene outside the panel has shifted, in panel pixels, and fails above one.
 `./ui_ghost.py <tag> --port <port>` measures the same thing on a real Settings list with the reader on
 the device.
 

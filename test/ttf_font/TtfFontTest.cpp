@@ -100,8 +100,8 @@ Reference emboldened(const std::vector<uint8_t>& file, const uint32_t cp, const 
   return emboldenedAt(file, cp, ttf::ppemFromPoints(points));
 }
 
-/// The same, slanted at the engine's shear, emboldened first when `bold`: what a glyph of a synthetic italic style must
-/// equal. The plan is the one a regular-only family merges.
+/// The same, slanted at the engine's shear, emboldened first when `bold`, fitted in y between: what a glyph of a
+/// synthetic italic style must equal. The plan is the one a regular-only family merges.
 Reference slantedAt(const std::vector<uint8_t>& file, const uint32_t cp, const uint32_t ppem, const bool bold = false) {
   FontBytes bytes(file.data(), static_cast<uint32_t>(file.size()));
   ttf::Face face;
@@ -109,9 +109,11 @@ Reference slantedAt(const std::vector<uint8_t>& file, const uint32_t cp, const u
   ttf::Rasterizer rasterizer;
   EXPECT_TRUE(rasterizer.allocate(
       ttf::planScratch(face, static_cast<uint32_t>(TtfFont::kMaxNativePx) << 6, ttf::kPoolBytesFlash, true, true)));
+  const ttf::StemFitReferences references = fitReferencesOf(rasterizer, bytes, face, ppem, bold, ttf::fitScriptOf(cp));
   Reference ref;
   EXPECT_EQ(ttf::Status::Ok, rasterizer.load(bytes, face, ttf::glyphIndex(bytes, face, cp), ppem, &ref.metrics));
   if (bold) EXPECT_EQ(ttf::Status::Ok, rasterizer.embolden(ttf::emboldenStrength(ppem), &ref.metrics));
+  EXPECT_EQ(ttf::Status::Ok, rasterizer.fit(references, false, &ref.metrics));
   EXPECT_EQ(ttf::Status::Ok, rasterizer.slant(&ref.metrics));
   EXPECT_EQ(ttf::Status::Ok, rasterizer.rasterize(rasterizer.output()));
   ref.bitmap.assign(rasterizer.output(), rasterizer.output() + ref.metrics.dataLength);
@@ -123,8 +125,8 @@ Reference slanted(const std::vector<uint8_t>& file, const uint32_t cp, const uin
 }
 
 /// What an italic style must draw for `cp`, where the slant may not fit: the first of the slanted glyph (emboldened
-/// first when `bold`), the same without the slant, and the plain one, that the rasterizer draws with left and top
-/// inside int8. `*leaning` says whether the slant stayed.
+/// first when `bold`), the same without the slant, and the plain one, each fitted and then unfitted, that the
+/// rasterizer draws with left and top inside int8. `*leaning` says whether the slant stayed.
 Reference drawnAt(const std::vector<uint8_t>& file, const uint32_t cp, const uint32_t ppem, const bool bold,
                   bool* leaning) {
   FontBytes bytes(file.data(), static_cast<uint32_t>(file.size()));
@@ -133,15 +135,18 @@ Reference drawnAt(const std::vector<uint8_t>& file, const uint32_t cp, const uin
   ttf::Rasterizer rasterizer;
   EXPECT_TRUE(rasterizer.allocate(
       ttf::planScratch(face, static_cast<uint32_t>(TtfFont::kMaxNativePx) << 6, ttf::kPoolBytesFlash, true, true)));
+  const ttf::StemFitReferences references = fitReferencesOf(rasterizer, bytes, face, ppem, bold, ttf::fitScriptOf(cp));
   const uint16_t index = ttf::glyphIndex(bytes, face, cp);
   Reference ref;
-  for (int attempt = 0; attempt < 3; ++attempt) {
-    const bool slant = attempt == 0;
-    const bool embolden = bold && attempt < 2;
+  for (int attempt = 0; attempt < 6; ++attempt) {
+    const bool fit = attempt % 2 == 0;
+    const bool slant = attempt < 2;
+    const bool embolden = bold && attempt < 4;
     ttf::Status status = rasterizer.load(bytes, face, index, ppem, &ref.metrics);
     if (status == ttf::Status::Ok && embolden) {
       status = rasterizer.embolden(ttf::emboldenStrength(ppem), &ref.metrics);
     }
+    if (status == ttf::Status::Ok && fit) status = rasterizer.fit(references, !face.italic && !slant, &ref.metrics);
     if (status == ttf::Status::Ok && slant) status = rasterizer.slant(&ref.metrics);
     const bool fits = ref.metrics.left >= INT8_MIN && ref.metrics.left <= INT8_MAX && ref.metrics.top >= INT8_MIN &&
                       ref.metrics.top <= INT8_MAX;
@@ -256,6 +261,59 @@ TEST_F(TtfFontTest, AStyleThatNoLongerMapsIsInstalledAgain) {
   EXPECT_NE(nullptr, font->font(kBold));
   expectDrawnAs(reference(files[kRegular].bytes, 'A', 14), *font, kRegular, font->glyph(kRegular, 'A'));
   expectDrawnAs(reference(files[kBold].bytes, 'A', 14), *font, kBold, font->glyph(kBold, 'A'));
+}
+
+namespace {
+
+uint32_t gReservedPages = 0;
+uint32_t reservedPages() { return gReservedPages; }
+
+}  // namespace
+
+// The pages a book's hyphenation trie needs beside the open store (TtfFont::Hooks::reservedMapPages): a store
+// installed without them is installed again with a log that leaves them, once.
+TEST_F(TtfFontTest, AStoreThatLeavesTooFewPagesForATrieIsInstalledAgainOnce) {
+  // The regular style's 4 pages, an index, a pair page and 2 spare leave 8 of 16 to the log.
+  flash.setFreePages(16);
+  ASSERT_NE(nullptr, open());
+  ASSERT_EQ(8u, open().set->stats().segments);
+  EXPECT_EQ(1, busy);
+
+  gReservedPages = 4;  // German's trie
+  TtfFont::Hooks hooks{};
+  hooks.reservedMapPages = &reservedPages;
+  TtfFont::setHooks(hooks);
+  {
+    const auto font = open();  // one set at a time holds the store's mappings, as on the device
+    ASSERT_NE(nullptr, font);
+    EXPECT_EQ(2, busy);
+    EXPECT_EQ(4u, font.set->stats().segments);
+    expectDrawnAs(reference(files[kRegular].bytes, 'A', 14), *font, kRegular, font->glyph(kRegular, 'A'));
+  }
+  EXPECT_NE(nullptr, open());
+  EXPECT_EQ(2, busy) << "a store that leaves the pages is kept";
+
+  gReservedPages = 2;  // a smaller trie: the store leaves more than it needs, and stays
+  EXPECT_NE(nullptr, open());
+  EXPECT_EQ(2, busy);
+}
+
+// Pages the log cannot spare are not reserved, and a store installed without them is not installed again at every
+// load for them.
+TEST_F(TtfFontTest, ReservedPagesTheLogCannotSpareInstallNothingAgain) {
+  flash.setFreePages(13);  // a five-page log: 4 reserved would leave it 1
+  gReservedPages = 4;
+  TtfFont::Hooks hooks{};
+  hooks.reservedMapPages = &reservedPages;
+  TtfFont::setHooks(hooks);
+  {
+    const auto font = open();
+    ASSERT_NE(nullptr, font);
+    EXPECT_EQ(5u, font.set->stats().segments);
+  }
+  EXPECT_NE(nullptr, open());
+  EXPECT_NE(nullptr, open());
+  EXPECT_EQ(1, busy);
 }
 
 TEST_F(TtfFontTest, AFamilyWithoutARegularStyleIsRefused) {
@@ -1101,6 +1159,23 @@ Font kernedBoxes() {
   return font;
 }
 
+// The boxes kerned as a font that splits its kern lookups by script kerns them (Segoe Script, Frank Ruehl CLM): latn's
+// lookup kerns A/B by -100 units, cyrl's A/B by -50 and C/D by -60.
+Font scriptKernedBoxes() {
+  Font font = kernedBoxes();
+  LayoutLookup latin;
+  PairSubtable latinPairs;
+  latinPairs.pairs = {{1, {{2, -100}}}};
+  latin.pairSubtables = {latinPairs};
+  LayoutLookup cyrillic;
+  PairSubtable cyrillicPairs;
+  cyrillicPairs.pairs = {{1, {{2, -50}}}, {3, {{4, -60}}}};
+  cyrillic.pairSubtables = {cyrillicPairs};
+  font.extraTables = {
+      {"GPOS", layoutTable({{"cyrl", {1}}, {"latn", {0}}}, {{"kern", {0}}, {"kern", {1}}}, {latin, cyrillic})}};
+  return font;
+}
+
 }  // namespace
 
 TEST_F(TtfFontTest, KerningIsTheFontsAtEachSizesScale) {
@@ -1114,6 +1189,15 @@ TEST_F(TtfFontTest, KerningIsTheFontsAtEachSizesScale) {
   ASSERT_TRUE(font->nativeFonts(48, fonts));
   EXPECT_EQ(-77, fonts[kRegular]->getKerning('A', 'B'));  // the same pair at 48 px: -4.8 px
   EXPECT_EQ(1u, font->kernLookups());
+}
+
+TEST_F(TtfFontTest, KerningTakesTheLatinLookupsFirst) {
+  // A/B's left glyph is one latn's kern lookup covers: it kerns by that alone, -100 units (every script's lookups
+  // together gave -150). C, which latn's leave out, kerns by cyrl's: -60 units.
+  useBuiltFont(scriptKernedBoxes());
+  const auto font = open();
+  EXPECT_EQ(-47, font->kerning(kRegular, 'A', 'B'));
+  EXPECT_EQ(-28, font->kerning(kRegular, 'C', 'D'));
 }
 
 TEST_F(TtfFontTest, CaeciliaLookupFlagsTakeLetterKerningAway) {
@@ -1135,7 +1219,8 @@ TEST_F(TtfFontTest, CaeciliaLookupFlagsTakeLetterKerningAway) {
 void markInstalledBeforeGdefKerning(SimNorFlash& chip) {
   glyphstore::Header header;
   std::memcpy(&header, chip.raw(), sizeof header);
-  ASSERT_EQ(glyphstore::kFlagGdefKerning, header.geometry.flags);  // as this firmware installs
+  // As this firmware installs; kerning by script came later still.
+  ASSERT_EQ(glyphstore::kFlagGdefKerning | glyphstore::kFlagScriptKerning, header.geometry.flags);
   header.geometry.flags = 0;
   header.check = glyphstore::fnv1a(&header, offsetof(glyphstore::Header, check));
   std::memcpy(chip.raw(), &header, sizeof header);
@@ -1203,6 +1288,75 @@ TEST_F(TtfFontTest, AStoreFromBeforeGdefKerningIsInstalledOnceMoreForAFamilyWhos
     ASSERT_NE(nullptr, open(identity));
     EXPECT_EQ(2, busy) << grantha;  // and kept from then on
   }
+}
+
+// The store as an install from before kerning by script left it: kFlagScriptKerning clear (the header's check written
+// again to match).
+void markInstalledBeforeScriptKerning(SimNorFlash& chip) {
+  glyphstore::Header header;
+  std::memcpy(&header, chip.raw(), sizeof header);
+  ASSERT_NE(0, header.geometry.flags & glyphstore::kFlagScriptKerning);  // as this firmware installs
+  header.geometry.flags &= static_cast<uint8_t>(~glyphstore::kFlagScriptKerning);
+  header.check = glyphstore::fnv1a(&header, offsetof(glyphstore::Header, check));
+  std::memcpy(chip.raw(), &header, sizeof header);
+}
+
+TEST_F(TtfFontTest, AStoreFromBeforeScriptKerningKeepsFamiliesWhoseKerningItDoesNotChange) {
+  // Source Serif, Noto Sans and Inter kern every script's letters by lookups those scripts share, and the boxes by
+  // latn's alone: their pairs are the same, and a store installed before keeps them.
+  const std::vector<std::vector<std::string>> families = {
+      {"SourceSerif4Caption/SourceSerif4Caption-Regular.ttf", "SourceSerif4Caption/SourceSerif4Caption-Bold.ttf",
+       "SourceSerif4Caption/SourceSerif4Caption-It.ttf", "SourceSerif4Caption/SourceSerif4Caption-BoldIt.ttf"},
+      {"NotoSans/NotoSans-Regular.ttf", "NotoSans/NotoSans-Bold.ttf", "NotoSans/NotoSans-Italic.ttf",
+       "NotoSans/NotoSans-BoldItalic.ttf"},
+      {"Inter/Inter-Regular.ttf", "Inter/Inter-Bold.ttf"},
+      {}};
+  for (uint8_t f = 0; f < families.size(); ++f) {
+    const auto& names = families[f];
+    if (names.empty()) {
+      useBuiltFont(kernedBoxes());
+    } else {
+      for (int s = 0; s < 4; ++s) files[s].bytes = s < static_cast<int>(names.size()) ? readFont(names[s]) : Bytes{};
+    }
+    const std::string name = names.empty() ? "boxes" : names[0];
+    const uint8_t identity[glyphstore::kIdentityBytes] = {'f', 'a', 'm', 'i',
+                                                          'l', 'y', '-', static_cast<uint8_t>('C' + f)};
+    busy = 0;
+    ASSERT_NE(nullptr, open(identity)) << name;
+    EXPECT_EQ(1, busy) << name;
+    markInstalledBeforeScriptKerning(flash);
+    ASSERT_NE(nullptr, open(identity)) << name;
+    EXPECT_EQ(1, busy) << name;  // not installed again
+    // Found to kern as before: remembered in the header sector's second-to-last word, so the next open skips the check.
+    uint32_t checked = 0;
+    std::memcpy(&checked, flash.raw() + glyphstore::kScriptCheckedOffset, sizeof checked);
+    EXPECT_EQ(glyphstore::kScriptCheckedMagic, checked) << name;
+    ASSERT_NE(nullptr, open(identity)) << name;
+    EXPECT_EQ(1, busy) << name;
+  }
+}
+
+TEST_F(TtfFontTest, AStoreFromBeforeScriptKerningIsInstalledOnceMoreForAFamilyWhoseKerningChanges) {
+  // The boxes kerned by script: A/B kerned -150 units before, -100 now. Installed again once, then kept.
+  useBuiltFont(scriptKernedBoxes());
+  ASSERT_NE(nullptr, open());
+  EXPECT_EQ(1, busy);
+  markInstalledBeforeScriptKerning(flash);
+  {
+    // Read-only, as a resume opens it: drawn as it is, its pairs as they were.
+    TtfFontSet same(flash);
+    ttf::FileSource sources[4];
+    sources[0] = files[0].source();
+    EXPECT_TRUE(same.load(&sources, 1, kIdentityA, [this] { ++busy; }, TtfFontSet::Install::Never));
+    EXPECT_EQ(1, busy);
+  }
+  ASSERT_NE(nullptr, open());
+  EXPECT_EQ(2, busy);  // installed again
+  uint32_t checked = 0;
+  std::memcpy(&checked, flash.raw() + glyphstore::kScriptCheckedOffset, sizeof checked);
+  EXPECT_EQ(glyphstore::kErased, checked);  // the new install's flag says it all
+  ASSERT_NE(nullptr, open());
+  EXPECT_EQ(2, busy);  // and kept from then on
 }
 
 TEST_F(TtfFontTest, StoredKerningServesTheNextBoot) {
@@ -1795,17 +1949,20 @@ TEST_F(TtfFontSetTest, APrefetchReadsTheOutlinesForwardThroughTheFile) {
   SimNorFlash chip{kSdOnlyBytes};
   const auto set = openFamilies(chip, {files}, busy);
   ASSERT_NE(nullptr, set);
+  // The stem fitter reads 'o' once, at the size's first miss (TtfFontSet::fitReferences): that miss comes first.
+  ASSERT_NE(nullptr, set->font(0)->glyph(kRegular, '.'));
+  const uint32_t before = set->font(0)->renders();
   files[kRegular].offsets.clear();
   set->font(0)->prefetch(kRegular, "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA");
   const std::vector<uint32_t>& reads = files[kRegular].offsets;
   ASSERT_GT(reads.size(), 4u);
   EXPECT_TRUE(std::is_sorted(reads.begin(), reads.end()));
-  const uint32_t rendered = set->font(0)->renders();
+  const uint32_t rendered = set->font(0)->renders() - before;
   EXPECT_EQ(52u, rendered);
   for (const uint32_t cp : {uint32_t{'a'}, uint32_t{'q'}, uint32_t{'Z'}}) {
     expectDrawnAs(reference(files[kRegular].bytes, cp, 14), *set->font(0), kRegular, set->font(0)->glyph(kRegular, cp));
   }
-  EXPECT_EQ(rendered, set->font(0)->renders());  // stored by the batch
+  EXPECT_EQ(before + rendered, set->font(0)->renders());  // stored by the batch
 }
 
 TEST_F(TtfFontSetTest, AFileOnTheCardThatChangedInstallsTheSetAgain) {

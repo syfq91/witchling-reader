@@ -57,6 +57,11 @@ class TtfFont {
     /// Whether a glyph drawn now counts as a use for the store's reclaims: the app answers true in the renderer's
     /// black-and-white pass, the first of a page's passes. Null counts every draw.
     bool (*countsDraw)() = nullptr;
+    /// MMU pages another mapping needs while the store is open (on the C3, the largest hyphenation trie the flash
+    /// holds: HyphenationPacks::triePagesToKeep()). The install plans them out of the log
+    /// (glyphstore::PlanInput::reservedMapPages), and a load installs again a store whose log leaves fewer than a plan
+    /// for today would. Null reserves none.
+    uint32_t (*reservedMapPages)() = nullptr;
   };
   static void setHooks(const Hooks& hooks);
 
@@ -253,7 +258,7 @@ class TtfFont {
   void renderPending(const Size& size, uint8_t style, uint8_t count, FontBytes& bytes);
   const EpdGlyph* render(const Size& size, uint8_t style, uint32_t codepoint, bool haveKey, uint32_t key);
   ttf::Status load(FontBytes& bytes, const ttf::Face& face, uint16_t index, const Size& size, uint8_t style,
-                   EpdGlyph* metrics);
+                   uint32_t codepoint, EpdGlyph* metrics);
 
   TtfFontSet& set_;
   uint8_t family_;  // its index in the set: in its face entries and pair slots
@@ -423,11 +428,19 @@ class TtfFontSet {
 
   TtfFont::StylesResult openStyles(const Files* families, uint8_t count, ttf::ScratchPlan* plan);
   bool install(const Files* families, uint8_t count, const uint8_t* identity, const std::function<void()>& onBusy);
+  // Whether the open store's log leaves `reserved` pages beside it as a plan made now, from `freeMapPages` (measured
+  // with nothing of the store mapped) and its own styles, would.
+  bool leavesReservedPages(uint32_t freeMapPages, uint32_t reserved) const;
   const EpdGlyph* drawToRing(const EpdGlyph& metrics);
   void freeRingSlot(uint8_t slot);
   void freeRing();
   bool ownsBitmap(const EpdGlyph* glyph, const uint8_t*& bitmap) const;
   void failed(uint8_t style, uint32_t codepoint, ttf::Status status, bool haveKey, uint32_t key);
+  // The stem fitter's reference values for `script`'s glyphs of `face` at `ppem26_6`, emboldened or not: from fits_,
+  // else measured on its 'o' or the script's characters (TtfFont.cpp). Loads them into the scratch block: call before
+  // loading the glyph.
+  ttf::Status fitReferences(FontBytes& bytes, const ttf::Face& face, uint32_t ppem26_6, bool bold,
+                            ttf::FitScript script, ttf::StemFitReferences* references);
   void noteCommit(FlashGlyphStore::Commit result);
   void noteWiped(uint32_t startMs);
   uint32_t batchCapacity() const { return rasterizer_.plan().outputBytes; }
@@ -440,6 +453,19 @@ class TtfFontSet {
   NorFlash& flash_;
   FlashGlyphStore store_;
   ttf::Rasterizer rasterizer_;
+  // The stem fitter's reference values (TtfStemFit.h) of the faces, sizes, weights and scripts drawn last, each
+  // measured once (fitReferences()); a newcomer takes the oldest entry. A body's four styles, a heading size and an
+  // accent family fit together.
+  struct FitEntry {
+    uint32_t face = 0;  // the face's stamp; 0: empty
+    uint16_t ppem = 0;
+    bool bold = false;
+    ttf::FitScript script = ttf::FitScript::Default;
+    ttf::StemFitReferences references;
+  };
+  static constexpr uint8_t kFitEntries = 8;
+  FitEntry fits_[kFitEntries];
+  uint8_t nextFit_ = 0;
   // SD mode's page cache while a miss has one: ownedPages_, or a lookup's block of the lent arena.
   ttf::SdPageCache* sdPages_ = nullptr;
   std::unique_ptr<ttf::SdPageCache> ownedPages_;
@@ -453,6 +479,9 @@ class TtfFontSet {
   // During a load: the store predates GDEF-aware kerning (glyphstore::kFlagGdefKerning) and a style's kerning depends
   // on GDEF, so the pairs it holds are not those the style kerns now.
   bool kerningPredatesGdef_ = false;
+  // During a load: the store predates kerning by script (glyphstore::kFlagScriptKerning) and a style's kerning the
+  // script tiers change, so the pairs it holds are not those the style kerns now.
+  bool kerningPredatesScripts_ = false;
   bool missesStarved_ = false;  // the heap could not hold a miss's memory in this pass (beginMiss())
   bool ringMode_ = false;
 

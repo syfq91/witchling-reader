@@ -23,6 +23,7 @@
 #include <HalTiltSensor.h>
 #include <I18n.h>
 #include <Logging.h>
+#include <PowerWatch.h>
 #include <SPI.h>
 #include <WiFi.h>
 #include <builtinFonts/all.h>
@@ -62,6 +63,9 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "network/OtaBootSwitch.h"
+#include "network/WifiJoinTally.h"
+#include "network/WifiJoinWatch.h"
+#include "network/WifiSessionEnd.h"
 #include "util/ButtonNavigator.h"
 #include "util/WakeTrace.h"
 
@@ -281,7 +285,6 @@ static void silentRestartToSleep(bool fromTimeout) {
   LOG_INF("MAIN", "Silent restart (target=sleep, framebuffers released, fromTimeout=%d)", fromTimeout ? 1 : 0);
   restartKeepingFlashArea();
 }
-
 
 // Earliest millis() value at which a held-power-button press is allowed to trigger sleep.
 // Set near the end of setup() so a wake-press held a bit too long does not bounce straight
@@ -1124,7 +1127,6 @@ void setup() {
   ButtonNavigator::setMappedInputManager(mappedInputManager);
   buttonEventManager.setReaderOnTopQuery([] { return activityManager.currentIsReaderActivity(); });
 
-
   // Navigation follows the screen, not the panel: rotating the device rotates which physical
   // button means "up". The input layer sits below the renderer and so cannot ask it directly —
   // this bridges the two, and is queried live so it can never go stale.
@@ -1323,7 +1325,6 @@ void loop() {
   const unsigned long loopStartTime = millis();
   mappedInputManager.update();
   buttonEventManager.update();
-
   // Must follow the drain above and precede every power consumer below.
   serviceBootPowerRelease();
   halTiltSensor.update(static_cast<CrossPointTiltPageTurn::Value>(SETTINGS.tiltPageTurn),
@@ -1669,6 +1670,13 @@ void loop() {
   const unsigned long activityStartTime = millis();
   activityManager.loop();
   const unsigned long activityDuration = millis() - activityStartTime;
+  // Time spent inside the activity's loop() is work, not idle time. The OPDS browser downloads a book whole inside one
+  // call, and turns DOWNLOADING (which holds off auto-sleep) only inside it, after the sleep check above: a download
+  // longer than the sleep timeout put the device to sleep the moment it returned. Both clocks move, as the idle
+  // governor below reads lastActivityTime and would light-sleep straight after the download. Both were stamped before
+  // the call, so neither passes millis(). Ported from crosspoint-reader PR #4538 (John Stader, @jstader).
+  lastActivityTime += activityDuration;
+  sleepTimerStart += activityDuration;
 
   // After the activity's pass, so a pending CMD:IDLE sees what it queued.
   SerialTestApi::service();

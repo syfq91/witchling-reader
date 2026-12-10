@@ -368,7 +368,8 @@ void SystemInformationActivity::afterUiRender() {
   drawRow(tr(STR_LANGUAGE), languageValue());
 
   // Uptime, light sleep, battery, and deep sleep when known.
-  drawSection(tr(STR_SEC_RUNTIME), status.deepSleepSeconds > 0 ? 4 : 3);
+  const bool hasGauge = status.gauge.designMah > 0;
+  drawSection(tr(STR_SEC_RUNTIME), 3 + (status.deepSleepSeconds > 0 ? 1 : 0) + (hasGauge ? 1 : 0));
   const uint32_t h = status.uptimeSeconds / 3600;
   const uint32_t m = (status.uptimeSeconds % 3600) / 60;
   const uint32_t s = status.uptimeSeconds % 60;
@@ -441,6 +442,14 @@ void SystemInformationActivity::afterUiRender() {
     batteryLabel += ")";
   }
   drawRow(tr(STR_BATTERY), batteryLabel);
+  // The gauge's own numbers behind that percentage: remaining / full charge, and the design capacity the full charge
+  // is learned from. A design capacity of 3000 mAh is TI's default, not the cell (see SystemStatus::gauge).
+  if (hasGauge) {
+    char capacityBuf[28];
+    snprintf(capacityBuf, sizeof(capacityBuf), "%u / %u / %u mAh", static_cast<unsigned>(status.gauge.remainingMah),
+             static_cast<unsigned>(status.gauge.fullChargeMah), static_cast<unsigned>(status.gauge.designMah));
+    drawRow(tr(STR_GAUGE_CAPACITY), capacityBuf);
+  }
 
   drawSection(tr(STR_SEC_STORAGE), 1);
   if (!sdStatusReady_) {

@@ -157,7 +157,7 @@ void ActivityManager::renderTaskLoop() {
       // A Dark Mode change since the last frame (Settings, the web settings, the light drawer) lands on this one.
       applyOutputPolarity();
       renderer.setRefreshBudgetPages(static_cast<uint8_t>(SETTINGS.getRefreshFrequency()));
-      renderer.countFastRefreshes(true);
+      renderer.setCleanAfterPictures(SETTINGS.halfRefreshAfterImagePage != 0);
       {
         // A screen that draws book text draws its first-sight glyphs in the secondary framebuffer, not on the heap:
         // black-and-white screens all. The reader keeps it for its grayscale passes and pre-renders.

@@ -42,13 +42,15 @@ inline const char* displayControllerName(BoardConfig::DisplayController controll
 // Snapshot of device system status, shared between the web server and the
 // System Information activity so both surfaces show consistent data.
 struct SystemStatus {
-  // The build's Git-derived identity: CROSSPOINT_VERSION, and the display/hardware
-  // SDK name + version (CROSSPOINT_DISPLAY_SDK, e.g. "FreeInk 61aa2aa"). Defined out
-  // of line in SystemStatus.cpp, never read here: scripts/git_branch.py hands those
-  // two defines only to the sources whose own text names them, and this header is
+  // The build's Git-derived identity: CROSSPOINT_VERSION, the display/hardware
+  // SDK name + version (CROSSPOINT_DISPLAY_SDK, e.g. "FreeInk 61aa2aa") and the
+  // commit. Defined out of line in SystemStatus.cpp, never read here: scripts/git_branch.py
+  // hands those defines only to the sources whose own text names them, and this header is
   // included by sources that do not (the web server, the settings dispatcher).
   static const char* firmwareVersion();
   static const char* displaySdkVersion();
+  // The checkout's short commit, "-dirty" when tracked files differed from it: CMD:VERSION.
+  static const char* gitCommit();
 
   const char* version;
   const char* displaySdk;  // display/hardware SDK name + version
@@ -75,6 +77,11 @@ struct SystemStatus {
   uint64_t flashAppPartitionSize;  // Size of the running OTA app partition
   uint16_t batteryPercent;
   bool charging;
+  // A BQ27220's remaining, full-charge and design capacity in mAh; all 0 on a board without one (issue #1064).
+  // batteryPercent is remaining over full charge, rounded up, so it moves in steps of about 6.5 mAh on the X3's
+  // cell: remaining shows whether the gauge counts a short session at all. A design capacity of TI's 3000 mAh
+  // default on a smaller cell makes the percentage crawl and the device die near 80%.
+  HalPowerManager::GaugeCapacity gauge;
   uint32_t uptimeSeconds;
   uint64_t sdTotalBytes;
   uint64_t sdUsedBytes;
@@ -136,6 +143,7 @@ struct SystemStatus {
     // bus pull-ups made this read HIGH (= "charging") permanently. The power
     // manager also asks a charger IC, which sees a wall charger (Picco, T5S3).
     s.charging = powerManager.isExternalPowerPresent();
+    if (!powerManager.readGaugeCapacity(s.gauge)) s.gauge = {};
     s.uptimeSeconds = millis() / 1000;
     const auto& sleepStats = powerManager.lightSleepStats();
     s.lightSleepRaw = sleepStats;

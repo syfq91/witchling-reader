@@ -21,6 +21,8 @@
 #include "CrossPointSettings.h"
 #include "SdCardFontGlobals.h"
 #include "activities/settings/SettingInfo.h"
+#include "activities/settings/TextAntiAliasingOption.h"
+#include "components/themes/PanelMetrics.h"
 
 // Shared settings list used by both the device settings UI and the web settings API.
 //
@@ -198,16 +200,9 @@ inline void buildSettings(const RowSink& emit) {
   emit(SettingInfo::Toggle(StrId::STR_FONT_SIZE_NORMALIZATION, &CrossPointSettings::fontSizeNormalization,
                            "fontSizeNormalization", StrId::STR_CAT_READER)
            .withSubmenu(StrId::STR_MENU_READER_FONT));
-  emit(SettingInfo::Toggle(StrId::STR_TEXT_AA, &CrossPointSettings::textAntiAliasing, "textAntiAliasing",
-                           StrId::STR_CAT_READER)
-           .withSubmenu(StrId::STR_MENU_READER_FONT)
-           .requiring(SettingRequires::GrayscalePanel));
-  // Global on purpose: a book's Text Anti-Aliasing override still turns AA off, but how the panel
-  // draws it is one choice for the device, so there is no per-book override of this.
-  emit(SettingInfo::Toggle(StrId::STR_ONE_PASS_AA, &CrossPointSettings::onePassTextAa, "onePassTextAa",
-                           StrId::STR_CAT_READER)
-           .withSubmenu(StrId::STR_MENU_READER_FONT)
-           .requiring(SettingRequires::OnePassTextPanel));
+  // Asked of the driver at each build of the rows: before the display is up (the settings load) it answers no
+  // Fast, and the row still keeps a stored Two-Pass (TextAntiAliasingOption::optionOf).
+  emit(TextAntiAliasingOption::make(display.supportsOnePassText()));
   emit(SettingInfo::Enum(
            StrId::STR_TEXT_DARKNESS, &CrossPointSettings::textDarkness,
            {StrId::STR_NORMAL, StrId::STR_DARK, StrId::STR_EXTRA_DARK, StrId::STR_MAX_DARK, StrId::STR_LIGHTER},
@@ -439,8 +434,6 @@ inline bool boardHas(const SettingRequires capability) {
     case SettingRequires::GrayscalePanel:
       // cppcheck-suppress knownConditionTrueFalse ; a compile-time constant on Murphy, live on the other boards
       return HalCapabilities::panelShowsGray();
-    case SettingRequires::OnePassTextPanel:
-      return display.supportsOnePassText();
     case SettingRequires::TouchPanel:
     case SettingRequires::ReadingLight:
     case SettingRequires::WarmLight:
@@ -470,10 +463,6 @@ inline bool boardKeeps(const SettingRequires capability) {
       return HalCapabilities::hasTouch();
     case SettingRequires::MultiTouchPanel:
       return HalCapabilities::hasMultiTouch();
-    case SettingRequires::OnePassTextPanel:
-      // The settings load before the display comes up, so the driver cannot be asked yet, and a row
-      // missing from that load would go from the next save. A spare row costs a board nothing.
-      return true;
     case SettingRequires::Nothing:
     case SettingRequires::TiltSensor:
     case SettingRequires::GrayscalePanel:

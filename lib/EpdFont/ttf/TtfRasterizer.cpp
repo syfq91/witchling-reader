@@ -145,17 +145,19 @@ Orientation orientation(const FT_Vector* points, const unsigned short* contours,
   xshift = xshift > 0 ? xshift : 0;
   int yshift = msb(static_cast<uint32_t>(yMax - yMin)) - 14;
   yshift = yshift > 0 ? yshift : 0;
+  // After the shifts an x is within [-2^15, 2^15), a y within 2^24 and a difference of two y within 2^15 either way:
+  // the factors fit 32 bits and only their product needs 64, one widening multiplication on the C3 rather than three.
   int64_t area = 0;
   int last = -1;
   for (uint16_t c = 0; c < numContours; ++c) {
     const int first = last + 1;
     last = contours[c];
-    int64_t prevX = points[last].x >> xshift;
-    int64_t prevY = points[last].y >> yshift;
+    int32_t prevX = static_cast<int32_t>(points[last].x >> xshift);
+    int32_t prevY = static_cast<int32_t>(points[last].y >> yshift);
     for (int n = first; n <= last; ++n) {
-      const int64_t curX = points[n].x >> xshift;
-      const int64_t curY = points[n].y >> yshift;
-      area += (curY - prevY) * (curX + prevX);
+      const int32_t curX = static_cast<int32_t>(points[n].x >> xshift);
+      const int32_t curY = static_cast<int32_t>(points[n].y >> yshift);
+      area += static_cast<int64_t>(curY - prevY) * (curX + prevX);
       prevX = curX;
       prevY = curY;
     }
@@ -465,7 +467,7 @@ const char* statusName(const Status status) {
 }
 
 ScratchPlan planScratch(const Face& face, const uint32_t maxPpem26_6, const uint32_t poolBytes, const bool emboldened,
-                        const bool slanted) {
+                        const bool slanted, const bool fitted) {
   ScratchPlan plan;
   if (face.outlines == Face::Outlines::Cff) {
     // A CFF font's maxp (version 0.5) does not count points or contours: the caps, and the interpreter's state.
@@ -492,6 +494,12 @@ ScratchPlan planScratch(const Face& face, const uint32_t maxPpem26_6, const uint
   }
   width = width < em ? em : width > 255 ? 255 : width;
   height = height < em ? em : height > 255 ? 255 : height;
+  if (fitted) {
+    // Room for the stem fitter's moves: an end of the box moves by up to a pixel, which can cross two pixel boundaries.
+    // At the cap itself there is none; such a glyph is drawn unfitted (TtfFont::load).
+    width = std::min<int32_t>(255, width + 4);
+    height = std::min<int32_t>(255, height + 4);
+  }
   // Room below the output cap for synthetic italic's shear: the planned height times kSlant, rounded up, across.
   // After the clamps: the shear grows with whatever height a glyph has. At the cap itself there is none; such a glyph
   // is drawn upright (TtfFont::load).
@@ -540,6 +548,8 @@ bool Rasterizer::setPlan(const ScratchPlan& plan) {
   // the outline, and the pool is ftgrays' only during rasterize(), which sets it up again each time: the two never need
   // it at once. setPlan() refuses a pool under 2,048 bytes, more than the state takes.
   static_assert(kCffDecoderBytes <= 2048, "the CFF interpreter's state fits the smallest pool");
+  // The stem fitter's tables live there too, between load() and rasterize(), after the interpreter is done.
+  static_assert(kStemFitScratchBytes <= 2048, "the stem fitter's tables fit the smallest pool");
   decoderOffset_ = 0;
   outputOffset_ = tagsOffset_ + plan.points;
   blockBytes_ = outputOffset_ + plan.outputBytes;
@@ -610,27 +620,31 @@ Status Rasterizer::load(FontBytes& bytes, const Face& face, const uint16_t glyph
 }
 
 Status Rasterizer::placeBox(EpdGlyph* metrics) {
+  if (numPoints_ == 0) return placeBox(metrics, nullptr);
+  // FreeType's control box.
+  const auto* points = reinterpret_cast<const FT_Vector*>(block_ + pointsOffset_);
+  FT_BBox box{points[0].x, points[0].y, points[0].x, points[0].y};
+  for (uint16_t i = 1; i < numPoints_; ++i) {
+    box.xMin = points[i].x < box.xMin ? points[i].x : box.xMin;
+    box.yMin = points[i].y < box.yMin ? points[i].y : box.yMin;
+    box.xMax = points[i].x > box.xMax ? points[i].x : box.xMax;
+    box.yMax = points[i].y > box.yMax ? points[i].y : box.yMax;
+  }
+  return placeBox(metrics, &box);
+}
+
+Status Rasterizer::placeBox(EpdGlyph* metrics, const FT_BBox_* control) {
   auto* points = reinterpret_cast<FT_Vector*>(block_ + pointsOffset_);
   int32_t left = 0;
   int32_t top = 0;
   int32_t width = 0;
   int32_t height = 0;
-  if (numPoints_ > 0) {
+  if (control) {
     // FreeType's bitmap box for gray rendering: the control box, floored and ceiled to whole pixels.
-    FT_Pos xMin = points[0].x;
-    FT_Pos yMin = points[0].y;
-    FT_Pos xMax = xMin;
-    FT_Pos yMax = yMin;
-    for (uint16_t i = 1; i < numPoints_; ++i) {
-      xMin = points[i].x < xMin ? points[i].x : xMin;
-      yMin = points[i].y < yMin ? points[i].y : yMin;
-      xMax = points[i].x > xMax ? points[i].x : xMax;
-      yMax = points[i].y > yMax ? points[i].y : yMax;
-    }
-    left = static_cast<int32_t>(xMin >> 6);
-    const int32_t bottom = static_cast<int32_t>(yMin >> 6);
-    top = static_cast<int32_t>((yMax + 63) >> 6);
-    width = static_cast<int32_t>((xMax + 63) >> 6) - left;
+    left = static_cast<int32_t>(control->xMin >> 6);
+    const int32_t bottom = static_cast<int32_t>(control->yMin >> 6);
+    top = static_cast<int32_t>((control->yMax + 63) >> 6);
+    width = static_cast<int32_t>((control->xMax + 63) >> 6) - left;
     height = top - bottom;
     if (width > 255 || height > 255 || left < INT16_MIN || left > INT16_MAX || top < INT16_MIN || top > INT16_MAX) {
       return Status::Unsupported;
@@ -663,6 +677,21 @@ void Rasterizer::unbox() {
     points[i].x += left_ * 64;
     points[i].y += bottom_ * 64;
   }
+}
+
+int8_t Rasterizer::orientationNow() const {
+  const Orientation orient =
+      orientation(reinterpret_cast<const FT_Vector*>(block_ + pointsOffset_),
+                  reinterpret_cast<const unsigned short*>(block_ + contoursOffset_), numContours_, numPoints_);
+  return orient == Orientation::TrueType ? 1 : orient == Orientation::PostScript ? -1 : 0;
+}
+
+bool Rasterizer::outlinePoint(const uint16_t i, int32_t* x, int32_t* y) const {
+  if (loaded_ != Status::Ok || i >= numPoints_) return false;
+  const FT_Vector& point = reinterpret_cast<const FT_Vector*>(block_ + pointsOffset_)[i];
+  *x = static_cast<int32_t>(point.x) + left_ * 64;
+  *y = static_cast<int32_t>(point.y) + bottom_ * 64;
+  return true;
 }
 
 Status Rasterizer::slant(EpdGlyph* metrics) {

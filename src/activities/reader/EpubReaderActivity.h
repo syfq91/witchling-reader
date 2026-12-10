@@ -22,6 +22,8 @@
 #include "BookReaderOverrides.h"
 #include "BookSearchSession.h"
 #include "BookmarkStore.h"
+#include "BuildPageGray.h"
+#include "BuildThroughGate.h"
 #include "ChapterPageSpan.h"
 #include "CrossPointState.h"
 #include "EpubLinkBackStack.h"
@@ -386,7 +388,8 @@ class EpubReaderActivity final : public Activity {
   bool backgroundHeapLowTracked_ = false;
   // B is building the next chapter while the reader is on the last few pages of this one, so its
   // borrow survives page turns instead of being taken back by every render (see
-  // BG_BUILD_THROUGH_PAGES). Those pages draw in BW with no pre-render. Cleared when the buffer
+  // BG_BUILD_THROUGH_PAGES). Those pages draw in BW with no pre-render; the one still on screen
+  // when the buffer comes back gets its gray then (buildThroughGray_). Cleared when the buffer
   // goes back or the build passes to the foreground.
   bool backgroundBuildThrough_ = false;
   // The next chapter, abandoned to BG_BUILD_MAX_PREEMPTIONS while the reader was mid-chapter. It
@@ -450,8 +453,25 @@ class EpubReaderActivity final : public Activity {
     bool hasImages = false;
     int marginLeft = 0;
     int contentTop = 0;
+    BuildPageGray::Gray gray = BuildPageGray::Gray::None;
   };
   BuildPageOnScreen buildPageOnScreen_;
+  // The page a build-through sent out in black and white, its gray owed once the buffer is back
+  // (serviceBuildThroughGray, BuildThroughGate::owedGray). frame: framesShipped() after its
+  // refresh; while unchanged, the panel still shows that page. shown.spine -1: nothing owed.
+  struct BuildThroughGray {
+    BuildPageOnScreen shown;
+    uint32_t frame = 0;
+  };
+  BuildThroughGray buildThroughGray_;
+  // Called by both draws of a page (renderContents, displayPreRenderedPage): records the page when
+  // a build-through kept its gray off (grayWentOut false), clears the record otherwise. Any other
+  // frame on the panel makes the record stale (frame).
+  void noteBuildThroughPage(const Page& page, int marginLeft, int contentTop, bool grayWentOut);
+  // From the loop under the render lock, ahead of the look-ahead: arms the owed gray pass, or asks
+  // for a redraw. True when it did, or when it waits on something that passes within a tick and
+  // the work below must not draw into the write buffer meanwhile.
+  bool serviceBuildThroughGray();
   // The first open's Indexing popup, drawn by ReaderActivity before the book was indexed: the panel's frame count with
   // it on screen, and the orientation it was drawn in. The chapter build that follows leaves it there rather than paint
   // the same popup again, while nothing else has been drawn since (indexingPopupStillShown).
@@ -462,10 +482,23 @@ class EpubReaderActivity final : public Activity {
   };
   IndexingPopupOnScreen indexingPopupOnScreen_;
   bool indexingPopupStillShown() const;
-  // keepBuildPageOnScreen() owes the page's AA pass on a panel that otherwise draws AA inline: the pass asks for the
-  // next page's pre-render once it is done, as it does on the deferred-AA panels.
+  // keepBuildPageOnScreen() or serviceBuildThroughGray() owes the page's AA pass on a panel that otherwise draws AA
+  // inline: the pass asks for the next page's pre-render once it is done, as it does on the deferred-AA panels.
   bool preRenderAfterAa_ = false;
   bool keepBuildPageOnScreen();
+  // The deferred gray pass of the page the build drew (`shown`, loaded as `page`), its glyphs warmed first.
+  void armBuildPageGray(const BuildPageOnScreen& shown, std::unique_ptr<Page> page);
+  // How the gray of the page the live build draws can come while the build goes on (BuildPageGray::Pass).
+  BuildPageGray::Pass buildPageGrayPass() const;
+  // Between two build slices, where the gray comes while the build goes on, once the page's refresh is over: arms the
+  // deferred gray pass of the page the build drew (Restore; runDeferredGrayscalePass() runs it before the next slice),
+  // or runs it here (Redraw). True when it did either.
+  bool askBuildPageGray();
+  // The Redraw pass of the page `shown`, under the render lock, in the build's arena. False when it could not start.
+  bool runBuildPageGrayRedraw(const BuildPageOnScreen& shown);
+  // displayBuildPage() drew a page whose gray askBuildPageGray() is to ask for. A hint, read without the lock; the
+  // state under the lock decides, and clears it once the page has gone or its pass is asked for.
+  std::atomic<bool> buildPageGrayDue_{false};
   // The text a relayout or a sync landed on (noteLandedText). Cleared by a page turn.
   struct LandedText {
     int spine = -1;
@@ -665,9 +698,8 @@ class EpubReaderActivity final : public Activity {
   // --- render() pass dispatch (see RenderPass) ---
   // Opportunistically restore the secondary display buffer if a prior OOM degraded it.
   void recoverSecondaryBufferIfNeeded();
-  // The reader is within BG_BUILD_THROUGH_PAGES of the end of the chapter on screen, on a panel
-  // that can show pages while Background-B holds the secondary buffer: one whose FAST refresh
-  // needs no host-side previous frame (GfxRenderer::fastRefreshNeedsHostFrame() false, the X3).
+  // At most BG_BUILD_THROUGH_PAGES pages follow the one on screen in its chapter (the last four),
+  // on a panel that can show pages while Background-B holds the secondary buffer (BuildThroughGate).
   bool nearChapterEndForBuildThrough() const;
   // `spine` is a later file of the TOC chapter on screen, and the status bar shows the chapter page
   // counter, which stays an estimate until that file's page count is recorded (ChapterPageSpan).
@@ -1122,7 +1154,6 @@ class EpubReaderActivity final : public Activity {
   // Where the reader is, onto the link Back stack, as a followed link saves it. False with no section to save.
   bool pushLinkOrigin();
 
-
   // The book*Override members from `overrides`, the reverse of bookOverrides().
   void setBookOverrides(const BookReaderOverrides& overrides);
   // After a change of the book's own settings or the global ones: opens the book again where its Publisher Fonts now
@@ -1138,6 +1169,11 @@ class EpubReaderActivity final : public Activity {
   bool imagesTakeGrayPass(const Page& page) const;
   uint8_t getEffectiveParagraphAlignment() const;
   bool getEffectiveTextAntiAliasing() const;
+  // Text Anti-Aliasing's Fast, where the panel draws it (one refresh for a text page and its grey): the book's own
+  // choice, else the setting. On any other panel Fast is the setting's On, and pages go the two-pass way.
+  bool getEffectiveFastTextAntiAliasing() const;
+  // Off, Fast or Two-Pass (CrossPointSettings::TEXT_ANTI_ALIASING): the book's own choice, else the setting.
+  uint8_t effectiveTextAntiAliasingMode() const;
   // The book's own left and right margin, else the setting (CrossPointSettings::screenMarginHorizontal).
   uint8_t getEffectiveMarginHorizontal() const;
   bool getEffectiveExtraParagraphSpacing() const;

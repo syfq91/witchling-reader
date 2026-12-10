@@ -2118,6 +2118,35 @@ bool ChapterHtmlSlimParser::ensurePage() {
   return true;
 }
 
+bool ChapterHtmlSlimParser::placeUndrawnRuleSpace(const CssStyle& cssStyle, const BlockStyle& rule, const int emSize) {
+  // A percentage height is of a container whose height the content decides: it computes to auto, as in CSS. Each part
+  // is held to a page, which is all the room a blank can take, and keeps the y below in int16_t.
+  const int page = viewportHeight;
+  const int height = cssStyle.hasImageHeight() && cssStyle.imageHeight.unit != CssUnit::Percent
+                         ? std::clamp(cssStyle.imageHeight.toPixels(emSize, viewportWidth, cssViewport()), 0, page)
+                         : 0;
+  const int body =
+      std::min(height + std::clamp<int>(rule.paddingTop, 0, page) + std::clamp<int>(rule.paddingBottom, 0, page), page);
+  const int marginTop = std::clamp<int>(rule.marginTop, 0, page);
+  const int marginBottom = std::clamp<int>(rule.marginBottom, 0, page);
+  if (body == 0 && marginTop == 0 && marginBottom == 0) return true;
+  if (!ensurePage()) return false;
+  // lastBlockMarginBottom is the margin under the block above, already on the page: a margin that meets it adds only
+  // what it has more. The next block's margin-top meets this rule's margin-bottom the same way (applyBlockTopSpacing).
+  const int above = lastBlockMarginBottom;
+  if (body == 0) {
+    const int margin = std::max(marginTop, marginBottom);
+    currentPageNextY = static_cast<int16_t>(currentPageNextY + margin - std::min(above, margin));
+    lastBlockMarginBottom = static_cast<int16_t>(std::max(above, margin));
+    return true;
+  }
+  currentPageNextY = static_cast<int16_t>(currentPageNextY + marginTop - std::min(above, marginTop) + body);
+  noteBoxContent(currentPageNextY);  // a box around the rule holds its blank
+  currentPageNextY = static_cast<int16_t>(currentPageNextY + marginBottom);
+  lastBlockMarginBottom = static_cast<int16_t>(marginBottom);
+  return true;
+}
+
 bool ChapterHtmlSlimParser::addPageElement(std::unique_ptr<PageElement> element) {
   // A build the heap refused is over: stopForHeap stops only the SAX parser, and the paragraph being laid out goes on
   // through its lines, which a page the break in flight emitted would otherwise follow with a hole in it.
@@ -3277,7 +3306,7 @@ void ChapterHtmlSlimParser::startElement(void* userData, const char* name, const
     const int parentWidth =
         self->containerWidthStack_.empty() ? self->viewportWidth : self->containerWidthStack_.back().width;
     const int emSize = self->renderer.getFontAscenderSize(self->fontId);
-    const int w = cssStyle.imageWidth.toPixelsRounded(emSize, parentWidth);
+    const int w = cssStyle.imageWidth.toPixelsRounded(emSize, parentWidth, self->cssViewport());
     if (w >= 1 && w < parentWidth) {
       const bool relative = cssStyle.imageWidth.unit == CssUnit::Percent;
       const int16_t parentFixed = self->containerWidthStack_.empty() ? 0 : self->containerWidthStack_.back().fixedWidth;
@@ -3353,8 +3382,9 @@ void ChapterHtmlSlimParser::startElement(void* userData, const char* name, const
     // the table's block inset; we reuse BlockStyle::fromCssStyle so the 4em inset cap and the
     // em/percentage resolution stay shared with every other block.
     const int tableEmSize = self->renderer.getFontAscenderSize(self->fontId);
-    BlockStyle tableBlockStyle = BlockStyle::fromCssStyle(
-        cssStyle, tableEmSize, static_cast<CssTextAlign>(self->paragraphAlignment), self->viewportWidth);
+    BlockStyle tableBlockStyle =
+        BlockStyle::fromCssStyle(cssStyle, tableEmSize, static_cast<CssTextAlign>(self->paragraphAlignment),
+                                 self->viewportWidth, self->cssViewport());
     self->addAncestorInsets(tableBlockStyle, tableEmSize);
     const int16_t horizontalInset = tableBlockStyle.totalHorizontalInset();
     self->currentTable->contentWidth = (horizontalInset > 0 && horizontalInset < self->viewportWidth)
@@ -3735,8 +3765,9 @@ void ChapterHtmlSlimParser::startElement(void* userData, const char* name, const
                 if (hasCssHeight && hasCssWidth && dims.width > 0 && dims.height > 0) {
                   // Both CSS height and width set: resolve both, fit the image inside that box,
                   // then clamp to the current container.
-                  displayHeight = imgStyle.imageHeight.toPixelsRounded(emSize, self->viewportHeight);
-                  displayWidth = imgStyle.imageWidth.toPixelsRounded(emSize, containerWidth);
+                  displayHeight =
+                      imgStyle.imageHeight.toPixelsRounded(emSize, self->viewportHeight, self->cssViewport());
+                  displayWidth = imgStyle.imageWidth.toPixelsRounded(emSize, containerWidth, self->cssViewport());
                   if (displayHeight < 1) displayHeight = 1;
                   if (displayWidth < 1) displayWidth = 1;
                   // A browser stretches the image to fill a box of a different ratio. We
@@ -3760,7 +3791,8 @@ void ChapterHtmlSlimParser::startElement(void* userData, const char* name, const
                   LOG_TRC("EHP", "Display size from CSS height+width: %dx%d", displayWidth, displayHeight);
                 } else if (hasCssHeight && !hasCssWidth && dims.width > 0 && dims.height > 0) {
                   // Use CSS height (resolve % against viewport height) and derive width from aspect ratio
-                  displayHeight = imgStyle.imageHeight.toPixelsRounded(emSize, self->viewportHeight);
+                  displayHeight =
+                      imgStyle.imageHeight.toPixelsRounded(emSize, self->viewportHeight, self->cssViewport());
                   if (displayHeight < 1) displayHeight = 1;
                   displayWidth = roundedQuotient(int64_t{displayHeight} * dims.width, dims.height);
                   if (displayHeight > self->viewportHeight) {
@@ -3780,7 +3812,7 @@ void ChapterHtmlSlimParser::startElement(void* userData, const char* name, const
                 } else if (hasCssWidth && !hasCssHeight && dims.width > 0 && dims.height > 0) {
                   // Use CSS width (resolve % against container width) and derive
                   // height from aspect ratio.
-                  displayWidth = imgStyle.imageWidth.toPixelsRounded(emSize, containerWidth);
+                  displayWidth = imgStyle.imageWidth.toPixelsRounded(emSize, containerWidth, self->cssViewport());
                   if (displayWidth > containerWidth) displayWidth = containerWidth;
                   if (displayWidth < 1) displayWidth = 1;
                   displayHeight = roundedQuotient(int64_t{displayWidth} * dims.height, dims.width);
@@ -3817,7 +3849,8 @@ void ChapterHtmlSlimParser::startElement(void* userData, const char* name, const
                     !hasCssHeight && (!hasCssWidth || imgStyle.imageWidth.unit == CssUnit::Percent);
                 if (percentWrapper && sizedByContainer && self->floatDepth_ == 0 && dims.width > 0 && dims.height > 0) {
                   int floorWidth =
-                      hasCssWidth ? imgStyle.imageWidth.toPixelsRounded(emSize, unwrappedWidth) : unwrappedWidth;
+                      hasCssWidth ? imgStyle.imageWidth.toPixelsRounded(emSize, unwrappedWidth, self->cssViewport())
+                                  : unwrappedWidth;
                   floorWidth = std::min({floorWidth, unwrappedWidth, static_cast<int>(dims.width)});
                   int floorHeight = static_cast<int>(static_cast<int64_t>(floorWidth) * dims.height / dims.width);
                   if (floorHeight > self->viewportHeight) {
@@ -4084,7 +4117,7 @@ void ChapterHtmlSlimParser::startElement(void* userData, const char* name, const
 
   const int emSize = self->renderer.getFontAscenderSize(self->fontId);
   auto userAlignmentBlockStyle = BlockStyle::fromCssStyle(
-      cssStyle, emSize, static_cast<CssTextAlign>(self->paragraphAlignment), self->viewportWidth);
+      cssStyle, emSize, static_cast<CssTextAlign>(self->paragraphAlignment), self->viewportWidth, self->cssViewport());
   userAlignmentBlockStyle.direction = self->blockDirection(cssStyle);
   if (self->depth >= self->centerDepth_) {
     userAlignmentBlockStyle.alignment = CssTextAlign::Center;
@@ -4199,7 +4232,8 @@ void ChapterHtmlSlimParser::startElement(void* userData, const char* name, const
   if (matches(name, HEADER_TAGS, NUM_HEADER_TAGS)) {
     self->pushBlockStyleEntry(cssStyle);
     self->currentBlockSizeFromRoot_ = cssStyle.hasFontSizeMultiplier() && cssStyle.fontSizeRootRelative;
-    auto headerBlockStyle = BlockStyle::fromCssStyle(cssStyle, emSize, CssTextAlign::Center, self->viewportWidth);
+    auto headerBlockStyle =
+        BlockStyle::fromCssStyle(cssStyle, emSize, CssTextAlign::Center, self->viewportWidth, self->cssViewport());
     if (box.boxed) {
       headerBlockStyle.paddingLeft = static_cast<int16_t>(headerBlockStyle.paddingLeft + box.extraLeft);
       headerBlockStyle.paddingRight = static_cast<int16_t>(headerBlockStyle.paddingRight + box.extraRight);
@@ -4371,9 +4405,11 @@ void ChapterHtmlSlimParser::startElement(void* userData, const char* name, const
     }
     self->clearSpentBlockDirection(self->depth);
     self->applyPendingPageBreak();
-    // A rule the book leaves nothing to draw of only ends the block: a section break that is a centred dash, with the
-    // <hr> kept for the structure, has no line and takes no room.
-    if (!self->embeddedStyle || !cssStyle.hidesRule()) {
+    // A rule the book leaves nothing to draw of has no line: a section break that is a centred dash, with the <hr> kept
+    // for the structure, or a blank the <hr>'s height makes (#1081), which keeps its room.
+    if (self->embeddedStyle && cssStyle.hidesRule()) {
+      if (!self->placeUndrawnRuleSpace(cssStyle, userAlignmentBlockStyle, emSize)) return;
+    } else {
       if (!self->ensurePage()) return;
       const int lineHeight = self->lineCompression.apply(self->renderer.getLineHeight(self->fontId));
       const int16_t marginV = static_cast<int16_t>(lineHeight / 2);
@@ -4565,7 +4601,7 @@ void ChapterHtmlSlimParser::startElement(void* userData, const char* name, const
         // margin-left on an inline span acts as a per-line indent (poem stanza pattern).
         // Applied immediately to the current block because the span closes before the
         // trailing <br>, so the indent must be on the block that receives the text.
-        const int16_t marginPx = cssStyle.marginLeft.toPixelsInt16(emSize, self->viewportWidth);
+        const int16_t marginPx = cssStyle.marginLeft.toPixelsInt16(emSize, self->viewportWidth, self->cssViewport());
         entry.hasMarginLeft = true;
         entry.marginLeftPx = marginPx;
         if (marginPx > 0 && self->currentTextBlock) {

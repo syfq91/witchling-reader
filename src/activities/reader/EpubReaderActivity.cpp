@@ -31,6 +31,7 @@
 #include <Epub/hyphenation/Hyphenator.h>
 #include <FontCacheManager.h>
 #include <FontDecompressor.h>
+#include <FrameRegion.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <GlyphProvider.h>
@@ -52,6 +53,7 @@
 #include <memory>
 #include <optional>
 
+#include "BookEnd.h"
 #include "BookSearchActivity.h"
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
@@ -268,10 +270,25 @@ constexpr uint32_t LARGEST_FREE_BLOCK_SLACK = 16;
 // next chapter opened on "Indexing". A text chapter builds in 0.4-1 s of slices, which fits into
 // the waveforms of the few turns left.
 //
-// The price is paid on those pages only, and only while the build runs: they draw in BW with the
-// normal refresh, without anti-aliasing or a pre-render of the page after. At that pace the AA was
-// already being lost ("AA replay skipped: page preempted by navigation"). If the reader reaches
-// the next chapter first, Background-C adopts the live build (see buildSection).
+// The window is the page with BG_BUILD_THROUGH_PAGES pages after it and every page after that,
+// so the last four (nearChapterEndForBuildThrough). Build-through happens only when the next chapter
+// is not laid out yet once the reader is in it. B lays it out as soon as fewer than
+// BG_BUILD_LOOKAHEAD_PAGES of runway are left and a page has stayed up for the quiet period, so at
+// a steady pace it is cached long before, and the last pages draw like any other. It is not when:
+//   - the reader lands in the window: opens the book, follows a link or a contents entry, or
+//     jumps there, or the chapter has four pages or fewer;
+//   - B lost the next chapter to page turns earlier in the chapter (BG_BUILD_MAX_PREEMPTIONS) and
+//     retries it here;
+//   - B was held back: the image lane had pictures to decode first (LaneBeforeBuild), or the last
+//     build ran short of memory and B pauses until the next chapter.
+//
+// The price is paid on those pages only, and only while the build runs: a page turned to then
+// draws in BW with the normal refresh, without anti-aliasing or a pre-render of the page after
+// (X4, 2026-11-17: text chapters of 31 and 54 pages built in 1.3 and 2.1 s). At that pace the AA
+// was already being lost ("AA replay skipped: page preempted by navigation"). The page still on
+// screen when the buffer comes back gets its gray then (serviceBuildThroughGray); before, it
+// stayed BW until the next turn. If the reader reaches the next chapter first, Background-C
+// adopts the live build (see buildSection).
 //
 // X3 only: its controller keeps the displayed frame as the diff baseline, so a FAST refresh needs
 // no host-side copy of the previous frame. The X4 would first need its RED RAM seeded from the
@@ -576,15 +593,17 @@ inline void logReaderMemSnapshot(const char*) {}
 inline void noteHeapWatermark(const char*) {}
 #endif
 
-// Computes the [0..100] EPUB progress percent. Returns 0 when pageCount is unknown (sync/bookmark
-// pre-render writes), in which case the next saveProgress() will overwrite progress.bin with the
-// real value before the user can leave the reader.
+// Computes the [0..100] EPUB progress percent: where the page's top falls in the book, rounded half
+// up, and 100 on the book's last page only (BookEnd). Returns 0 when pageCount is unknown
+// (sync/bookmark pre-render writes), in which case the next saveProgress() will overwrite
+// progress.bin with the real value before the user can leave the reader.
 uint8_t epubProgressPercentByte(const Epub& epub, const int spineIndex, const int currentPage, const int pageCount) {
   if (pageCount <= 0) {
     return 0;
   }
-  const float chapterProgress = static_cast<float>(currentPage) / static_cast<float>(pageCount);
-  return ReaderUtils::fractionProgressPercentByte(epub.calculateProgress(spineIndex, chapterProgress));
+  const ProgressPpb top = epub.calculateProgress(spineIndex, ProgressPpb::of(currentPage, pageCount));
+  return static_cast<uint8_t>(
+      BookEnd::pagePercent(top.percentHalfUp(), spineIndex, epub.getSpineItemsCount(), currentPage, pageCount));
 }
 
 int clampPercent(int percent) {
@@ -626,6 +645,37 @@ class LentSecondary {
   BuildArena* holder_;
   std::optional<BuildArena> arena_;
 };
+
+// Before a LentSecondary over a page that stays on screen for its deferred gray pass. The return seeds the secondary
+// from the write buffer, and the pass's cleanup writes the secondary into the controller's previous-frame plane,
+// which the next FAST diffs against. After a refresh with the secondary in place the write buffer holds the frame from
+// two refreshes ago: on the X4 the Indexing popup over the previous page, which the next page then went out over
+// (#1067). So the write buffer is made the frame on screen first. RED is seeded from it as well, because the return
+// also makes the next FAST trust RED, which a FAST given its previous frame leaves one frame behind unless the
+// controller copies the new frame there itself. Nothing where the lend is the PSRAM arena, which moves no frame, or
+// where the secondary no longer holds the frame shown (an earlier lend came back), as before.
+void keepDisplayedFrameThroughLend(const GfxRenderer& renderer) {
+  if (renderer.lendsPsramArena() || !renderer.secondaryHoldsDisplayedFrame()) return;
+  renderer.syncRedRamFromFrameBuffer();  // returns at once where the FAST needs no host frame (the X3)
+  renderer.syncWriteBufferFromDisplayed();
+}
+
+// The two panel-native planes a page render fills as it draws (GfxRenderer::beginGrayCapture), for a page that goes out
+// with its gray in one push; the capture begins here and the caller ends it. Both or neither: false, with both null,
+// when they cannot be had, and the page goes out without them.
+bool beginGrayCapturePlanes(GfxRenderer& renderer, std::unique_ptr<uint8_t[]>& lsb, std::unique_ptr<uint8_t[]>& msb) {
+  const size_t planeBytes = static_cast<size_t>(renderer.getDisplayWidthBytes()) * renderer.getDisplayHeight();
+  lsb = makeUniqueNoThrow<uint8_t[]>(planeBytes);
+  msb = lsb ? makeUniqueNoThrow<uint8_t[]>(planeBytes) : nullptr;
+  if (!msb) {
+    lsb.reset();
+    return false;
+  }
+  memset(lsb.get(), 0, planeBytes);
+  memset(msb.get(), 0, planeBytes);
+  renderer.beginGrayCapture(lsb.get(), msb.get());
+  return true;
+}
 
 // A block on `arena`, released with the scope; nothing without an arena. Declared before what lives in the block.
 class ScopedArenaBlock {
@@ -1216,6 +1266,10 @@ void EpubReaderActivity::serviceBackgroundWork() {
     if (pendingGrayscale_.active) {
       return;  // AA still owed (display bus busy); it keeps priority over B/C
     }
+    // So is the gray of the page a build-through left in black and white, once the buffer is back.
+    if (serviceBuildThroughGray()) {
+      return;
+    }
   }
   // Background C (build of the section the reader is waiting on) takes priority over A and B:
   // the user has nothing to read until it produces pages. A/B are look-ahead work for a section
@@ -1248,8 +1302,8 @@ InputFirst::Press EpubReaderActivity::pressInFlight() const {
 }
 
 bool EpubReaderActivity::lookAheadMayRun() const {
-  return epub && section && readerPhase_ == ReaderPhase::READING && !backgroundWorkSuspended_ &&
-         !pendingPreRender && !usePreRenderedBuffer && !renderer.isRefreshPending() && !imageProcessingActive_;
+  return epub && section && readerPhase_ == ReaderPhase::READING && !backgroundWorkSuspended_ && !pendingPreRender &&
+         !usePreRenderedBuffer && !renderer.isRefreshPending() && !imageProcessingActive_;
 }
 
 bool EpubReaderActivity::stepGlyphStoreRoom() {
@@ -2804,7 +2858,7 @@ bool EpubReaderActivity::keepBuildPageOnScreen() {
   const BuildPageOnScreen shown = buildPageOnScreen_;
   buildPageOnScreen_ = {};
   if (!section || shown.spine != currentSpineIndex || shown.page != section->currentPage || shown.hasImages ||
-      uiOverPage()) {
+      uiOverPage() || uiOverPage()) {
     return false;
   }
   // What the render would have done first: the build is over, so its borrowed buffer goes back (the AA pass needs it).
@@ -2812,30 +2866,14 @@ bool EpubReaderActivity::keepBuildPageOnScreen() {
   lastRenderedSpineIndex_ = currentSpineIndex;
   lastRenderedPageIndex_ = section->currentPage;
   lastRenderedPageCount_ = section->pageCount;
-  // The build drew it in black and white: its AA comes as the pass a turn defers it to, over the page as it is.
+  // The build drew it in black and white: its AA comes as the pass a turn defers it to, over the page as it is. Unless
+  // it came while the build went on (BuildPageGray).
+  const bool grayOnScreen = !BuildPageGray::owedAtBuildEnd(shown.gray);
   bool aaOwed = false;
-  if (getEffectiveTextAntiAliasing() && renderer.hasSecondaryBuffer()) {
+  if (!grayOnScreen && getEffectiveTextAntiAliasing() && renderer.hasSecondaryBuffer()) {
     std::unique_ptr<Page> page = section->loadPageFromSectionFile();
     if (page) {
-      // The page's glyphs, as a render leaves them for its deferred pass: the build's draw gave its slots back for the
-      // rest of the build, and the pass without them took 1,458 ms of planes on the X3 (920 on the X4 Pro) against
-      // 116-149 ms after a turn (2026-11-15). The pass releases them (releasePageGlyphArena). As in renderContents(),
-      // the misses and the built-in fonts' ring take their scratch from the secondary buffer; given back seeded from
-      // the write buffer, which holds the page on screen, so it is still that page's frame for the pass's restore.
-      {
-        std::optional<LentSecondary> prewarmLend;
-        if (renderer.hasSecondaryBuffer()) prewarmLend.emplace(renderer);
-        const glyph_miss::Scope misses(prewarmLend ? prewarmLend->arena() : nullptr);
-        prewarmPageFonts(*page, shown.marginLeft, shown.contentTop);
-      }
-      sdFontSystem.releaseTtfMissMemory();
-      pendingGrayscale_.active = true;
-      pendingGrayscale_.page = std::move(page);
-      pendingGrayscale_.imagesGray = false;
-      pendingGrayscale_.fontId = getEffectiveReaderFontId();
-      pendingGrayscale_.marginLeft = shown.marginLeft;
-      pendingGrayscale_.contentTop = shown.contentTop;
-      markStagedForCurrentPage();
+      armBuildPageGray(shown, std::move(page));
       aaOwed = true;
       preRenderAfterAa_ = !usesDeferredAa();
     }
@@ -2848,9 +2886,230 @@ bool EpubReaderActivity::keepBuildPageOnScreen() {
     if (!aaOwed) requestUpdate();
   }
   LOG_INF("ERS", "Page %d of spine %d kept on screen after its build (AA %s)", section->currentPage + 1,
-          currentSpineIndex, aaOwed ? "owed" : "off");
+          currentSpineIndex,
+          aaOwed         ? "owed"
+          : grayOnScreen ? "on screen"
+                         : "off");
   return true;
 }
+
+void EpubReaderActivity::armBuildPageGray(const BuildPageOnScreen& shown, std::unique_ptr<Page> page) {
+  // The page's glyphs, as a render leaves them for its deferred pass: the build's draw gave its slots back for the
+  // rest of the build, and the pass without them took 1,458 ms of planes on the X3 (920 on the X4 Pro) against
+  // 116-149 ms after a turn (2026-11-15). The pass releases them (releasePageGlyphArena). As in renderContents(),
+  // the misses and the built-in fonts' ring take their scratch from the secondary buffer, given back seeded from the
+  // write buffer. The build's page went out with the secondary in place, so the write buffer is made that page first:
+  // it is the frame the pass's cleanup restores (keepDisplayedFrameThroughLend).
+  {
+    std::optional<LentSecondary> prewarmLend;
+    if (renderer.hasSecondaryBuffer()) {
+      keepDisplayedFrameThroughLend(renderer);
+      prewarmLend.emplace(renderer);
+    }
+    const glyph_miss::Scope misses(prewarmLend ? prewarmLend->arena() : nullptr);
+    prewarmPageFonts(*page, shown.marginLeft, shown.contentTop);
+  }
+  sdFontSystem.releaseTtfMissMemory();
+  pendingGrayscale_.active = true;
+  pendingGrayscale_.page = std::move(page);
+  pendingGrayscale_.imagesGray = false;
+  pendingGrayscale_.fontId = getEffectiveReaderFontId();
+  pendingGrayscale_.marginLeft = shown.marginLeft;
+  pendingGrayscale_.contentTop = shown.contentTop;
+  markStagedForCurrentPage();
+}
+
+void EpubReaderActivity::noteBuildThroughPage(const Page& page, const int marginLeft, const int contentTop,
+                                              const bool grayWentOut) {
+  buildThroughGray_ = {};
+  if (!backgroundBuildThrough_ || grayWentOut || !section || !getEffectiveTextAntiAliasing() || uiOverPage()) return;
+  buildThroughGray_.shown = {currentSpineIndex, section->currentPage, page.hasImages(), marginLeft, contentTop};
+  buildThroughGray_.frame = renderer.framesShipped();
+}
+
+bool EpubReaderActivity::serviceBuildThroughGray() {
+  // Under the render lock (serviceBackgroundWork). A build-through sent this page out in black and white: a turn landed
+  // while B was still laying out the next chapter in the buffer the gray needs (see BG_BUILD_THROUGH_PAGES). It stayed
+  // that way until the next turn (X4, 2.53 bench: page 71 of 74, build done 0.3 s after it went out, next press 1.3 s
+  // later). Its gray comes as soon as the buffer is back, ahead of the look-ahead that would take the buffer again.
+  const BuildThroughGray owed = buildThroughGray_;
+  if (owed.shown.spine < 0) return false;
+  BuildThroughGate::OwedGrayState state;
+  // And the write buffer still holds it: the pass's glyph lend and its restore take it for the page on screen. A build-
+  // through holds the pre-render off, and nothing below runs before this.
+  state.stillOnScreen = section && !section->hasActiveBuild() && owed.shown.spine == currentSpineIndex &&
+                        owed.shown.page == section->currentPage && owed.frame == renderer.framesShipped() &&
+                        !preRenderedPage.ready && !usePreRenderedBuffer;
+  state.antiAliasing = getEffectiveTextAntiAliasing();
+  state.overPage = uiOverPage() || uiOverPage();
+  state.bufferLent =
+      backgroundBorrowActive_ || secondaryBorrowed_ || secondaryBufferDegraded_ || !renderer.hasSecondaryBuffer();
+  // A render already asked for (the status refresh B held back, a relayout) draws the page again, and decides its gray.
+  state.busy = renderer.isRefreshPending() || pendingGrayscale_.active || imageProcessingActive_ ||
+               isUpdateSuperseded() || CooperativeAbort::shouldAbortLongTask();
+  state.hasImages = owed.shown.hasImages;
+  state.placeholders = pageHasPlaceholders;
+  switch (BuildThroughGate::owedGray(state)) {
+    case BuildThroughGate::OwedGray::Drop:
+      buildThroughGray_ = {};
+      return false;
+    case BuildThroughGate::OwedGray::Later:
+      // A lent buffer comes back through the work below (B's next slice ends its build): let it run. Anything else
+      // passes within a tick or two; until then nothing below may draw into the write buffer, which the pass's glyph
+      // lend and its restore take for the page on screen (a pre-render would).
+      return !state.bufferLent;
+    case BuildThroughGate::OwedGray::Redraw:
+      buildThroughGray_ = {};
+      LOG_INF("ERS", "Page %d of spine %d: drawn again with its gray after the build-through", owed.shown.page + 1,
+              owed.shown.spine);
+      requestUpdate();  // -> Normal pass, the buffer resident: pictures and gray
+      return true;
+    case BuildThroughGate::OwedGray::Pass:
+      break;
+  }
+  buildThroughGray_ = {};
+  std::unique_ptr<Page> page = section->loadPageFromSectionFile();
+  if (!page) return false;
+  // As keepBuildPageOnScreen(): the deferred pass over the page as it is, then the next page's pre-render, which the
+  // pass asks for once it is done and which a build-through had held off.
+  armBuildPageGray(owed.shown, std::move(page));
+  preRenderAfterAa_ = !usesDeferredAa();
+  if (section->currentPage + 1 < section->pageCount) {
+    pendingPreRender = true;
+    markStagedForCurrentPage();
+  }
+  LOG_INF("ERS", "Page %d of spine %d: AA owed after the build-through", owed.shown.page + 1, owed.shown.spine);
+  return true;
+}
+
+BuildPageGray::Pass EpubReaderActivity::buildPageGrayPass() const {
+  // keepsPreviousFrame(): the frame on screen is in the secondary buffer, false on an S3 only where the PSRAM arena
+  // could not be had and the buffer itself was lent. The arena is the live build's: Background-B's is handed back
+  // before a build of the chapter on screen starts, or adopted by it.
+  return BuildPageGray::passFor(HalCapabilities::buildsInPsram(), renderer.keepsPreviousFrame(),
+                                secondaryBorrowed_ && buildScratch_ && buildScratch_->valid());
+}
+
+bool EpubReaderActivity::askBuildPageGray() {
+  // The hint is read without the lock, so a tick with nothing due takes none. Taking the lock on every tick made the
+  // Picco's chapter build 53-66 ms slower in 2.2-2.9 s (AA off, against a build without this call, n=3, 2026-11-17);
+  // with the hint it built within 8 ms of that one.
+  if (!buildPageGrayDue_.load(std::memory_order_acquire) || RenderLock::peek()) {
+    return false;
+  }
+  RenderLock lock;
+  const BuildPageOnScreen shown = buildPageOnScreen_;
+  const BuildPageGray::Pass pass = buildPageGrayPass();
+  if (!section || !section->hasActiveBuild() || shown.spine != currentSpineIndex ||
+      shown.page != section->currentPage ||
+      !BuildPageGray::whileBuilding(pass, getEffectiveTextAntiAliasing(), shown.hasImages, uiOverPage()) ||
+      shown.gray != BuildPageGray::Gray::None) {
+    buildPageGrayDue_.store(false, std::memory_order_release);  // the page it was set for has gone, or has its gray
+    return false;
+  }
+  if (!BuildPageGray::asksPassNow(shown.gray, renderer.isRefreshPending(), pendingGrayscale_.active)) {
+    return false;  // a later tick
+  }
+  buildPageGrayDue_.store(false, std::memory_order_release);
+  buildPageOnScreen_.gray = BuildPageGray::Gray::Asked;
+  if (pass == BuildPageGray::Pass::Redraw) return runBuildPageGrayRedraw(shown);
+  std::unique_ptr<Page> page = section->loadPageFromActiveBuild(static_cast<uint16_t>(shown.page));
+  if (!page) return false;  // the build's end asks again
+  armBuildPageGray(shown, std::move(page));
+  LOG_INF("ERS", "Page %d of spine %d: AA asked for while the build goes on", shown.page + 1, currentSpineIndex);
+  return true;
+}
+
+bool EpubReaderActivity::runBuildPageGrayRedraw(const BuildPageOnScreen& shown) {
+  // Between two slices of the build, which holds the secondary buffer as its arena: the write buffer holds the page as
+  // it was pushed, and is the only copy of it. Everything the pass needs lives in a block of the arena's free tail, as
+  // displayBuildPage()'s draw does, and goes back with it before the next slice: the page (its text in the block), the
+  // status bar's pixels and the glyph slots. Nothing from the heap but the page's few objects, as that draw takes.
+  BuildArena& arena = *buildScratch_;
+  int bezelTop = 0, bezelRight = 0, bezelBottom = 0, bezelLeft = 0;
+  renderer.getOrientedViewableTRBL(&bezelTop, &bezelRight, &bezelBottom, &bezelLeft);
+  const BuildPageGray::ChromeBands bands = BuildPageGray::chromeBands(
+      renderer.getScreenWidth(), renderer.getScreenHeight(), bezelTop, UITheme::getStatusBarTopHeight(false),
+      bezelBottom, UITheme::getStatusBarBottomHeight(false));
+  const BuildPageGray::Rect& top = bands.top;
+  const BuildPageGray::Rect& bottom = bands.bottom;
+  const size_t topBytes = renderer.getRegionByteSize(top.x, top.y, top.width, top.height);
+  const size_t bottomBytes = renderer.getRegionByteSize(bottom.x, bottom.y, bottom.width, bottom.height);
+  size_t arenaFree = 0;
+  arena.freeTail(&arenaFree);
+  const auto heapBefore = static_cast<unsigned long>(esp_get_free_heap_size());
+  HalPowerManager::Lock powerLock;  // full clock, as for the deferred pass and the build's slices
+
+  BuildArena::Block block = arena.reserveBlock();
+  std::unique_ptr<Page> page = section->loadPageFromActiveBuild(static_cast<uint16_t>(shown.page), &arena);
+  uint8_t* const kept = page ? arena.allocArray<uint8_t>(topBytes + bottomBytes) : nullptr;
+  if (!kept) {
+    LOG_ERR("ERS",
+            "Page %d of spine %d: its gray waits for the build's end (arena %u B free, status bar %u B, page %s)",
+            shown.page + 1, currentSpineIndex, static_cast<unsigned>(arenaFree),
+            static_cast<unsigned>(topBytes + bottomBytes), page ? "loaded" : "not loaded");
+    page.reset();  // its text is in the block
+    arena.release(block);
+    return false;
+  }
+  // The frame as pushed: its digest, and the status bar's pixels, which are not drawn again (BuildPageGray).
+  const size_t frameBytes = renderer.getBufferSize();
+  const uint32_t pushed = frameregion::digest(renderer.getWriteTarget(), frameBytes);
+  if (topBytes > 0) renderer.copyRegionToBuffer(top.x, top.y, top.width, top.height, kept, topBytes);
+  if (bottomBytes > 0) {
+    renderer.copyRegionToBuffer(bottom.x, bottom.y, bottom.width, bottom.height, kept + topBytes, bottomBytes);
+  }
+
+  const int fontId = getEffectiveReaderFontId();
+  bool planeAborted = false;
+  bool frameKept = false;
+  GfxRenderer::GrayscaleTimings gt;
+  {
+    // The glyphs, as displayBuildPage() draws them: slots and misses in the arena, given back as the scope ends.
+    FontCacheManager::ScopedSlotArena slotArena(*renderer.getFontCacheManager(), &arena);
+    const glyph_miss::Scope misses(&arena);
+    prewarmPageFonts(*page, shown.marginLeft, shown.contentTop);
+    gt = renderer.renderGrayscalePlanesOverFrame(
+        [&](GfxRenderer::RenderMode) {
+          if (!page->renderTextOnly(renderer, fontId, shown.marginLeft, shown.contentTop, /*abortable=*/true)) {
+            planeAborted = true;
+          }
+        },
+        [&] { return planeAborted || aaPreemptedByNavigation(); },
+        [&] {
+          // displayBuildPage()'s draw of the page, without what is drawn over it: the status bar comes back as kept.
+          renderer.clearScreen();
+          {
+            ImageBlock::PlaceholderOnlyScope placeholders;
+            page->render(renderer, fontId, shown.marginLeft, shown.contentTop, /*forceLoadLargeImages=*/false,
+                         /*monochromeOutput=*/true);
+          }
+          if (topBytes > 0) renderer.copyBufferToRegion(top.x, top.y, top.width, top.height, kept, topBytes);
+          if (bottomBytes > 0) {
+            renderer.copyBufferToRegion(bottom.x, bottom.y, bottom.width, bottom.height, kept + topBytes, bottomBytes);
+          }
+          frameKept = frameregion::digest(renderer.getWriteTarget(), frameBytes) == pushed;
+          return frameKept;
+        });
+  }
+  page.reset();
+  if (!arena.release(block)) LOG_ERR("ERS", "Build page AA: arena block could not be released (out of order)");
+  if (!gt.aborted) buildPageOnScreen_.gray = BuildPageGray::Gray::Shown;
+  if (!frameKept) {
+    // Never seen; the driver was told it has no baseline, so the next push is a clean one.
+    LOG_ERR("ERS", "Build page AA: the page drawn again differs from the one pushed");
+  }
+  LOG_INF("ERS",
+          "Deferred AA%s (redraw, during the build): planes=%lums gray=%lums redraw=%lums frame=%s arena=%u+%u "
+          "heap=%lu->%lu",
+          gt.aborted ? " ABORTED" : "", gt.planesMs, gt.displayMs, gt.restoreMs, frameKept ? "same" : "DIFFERS",
+          static_cast<unsigned>(arenaFree), static_cast<unsigned>(topBytes + bottomBytes), heapBefore,
+          static_cast<unsigned long>(esp_get_free_heap_size()));
+  return true;
+}
+
+// Translate an absolute percent into a spine index plus a normalized position
+// within that spine so we can jump after the section is loaded.
 
 // Translate an absolute percent into a spine index plus a normalized position
 // within that spine so we can jump after the section is loaded.
@@ -2865,8 +3124,7 @@ void EpubReaderActivity::jumpToPercent(const int percent) {
   {
     RenderLock lock(*this);
     currentSpineIndex = targetSpineIndex;
-    navTarget = NavigationTarget::makePercent(
-        ProgressPpb(static_cast<uint32_t>(spineProgress * 1000000000.0F)));
+    navTarget = NavigationTarget::makePercent(ProgressPpb(static_cast<uint32_t>(spineProgress * 1000000000.0F)));
     section.reset();
   }
 }
@@ -3586,9 +3844,18 @@ bool EpubReaderActivity::imagesTakeGrayPass(const Page& page) const {
 bool EpubReaderActivity::getEffectiveTextAntiAliasing() const {
   // cppcheck-suppress knownConditionTrueFalse ; a compile-time constant on Murphy, live on the other boards
   if (!HalCapabilities::panelShowsGray()) return false;  // a book's stored override included
-  const bool wanted =
-      bookTextAntiAliasingOverride >= 0 ? bookTextAntiAliasingOverride != 0 : SETTINGS.textAntiAliasing != 0;
+  const bool wanted = effectiveTextAntiAliasingMode() != CrossPointSettings::TEXT_AA_OFF;
   return DarkMode::showsTextAntiAliasing(wanted, renderer.isOutputInverted(), renderer.invertsGrayFrame());
+}
+
+uint8_t EpubReaderActivity::effectiveTextAntiAliasingMode() const {
+  return bookTextAntiAliasingOverride >= 0 ? static_cast<uint8_t>(bookTextAntiAliasingOverride)
+                                           : SETTINGS.textAntiAliasing;
+}
+
+bool EpubReaderActivity::getEffectiveFastTextAntiAliasing() const {
+  return effectiveTextAntiAliasingMode() == CrossPointSettings::TEXT_AA_FAST && display.supportsOnePassText() &&
+         getEffectiveTextAntiAliasing();
 }
 
 uint8_t EpubReaderActivity::getEffectiveMarginHorizontal() const {
@@ -3607,8 +3874,7 @@ uint8_t EpubReaderActivity::getEffectiveTextDarkness() const {
 
 // The same choice where the planes are composed in the frame buffers (the X3, the X4).
 bool EpubReaderActivity::onePassComposedFor(const Page& page) const {
-  return SETTINGS.onePassTextAa != 0 && renderer.composesOnePassText() && getEffectiveTextAntiAliasing() &&
-         !imagesTakeGrayPass(page);
+  return getEffectiveFastTextAntiAliasing() && renderer.composesOnePassText() && !imagesTakeGrayPass(page);
 }
 
 // The page is in the write buffer. The buffer holding the page on screen becomes the old plane: it
@@ -3682,7 +3948,7 @@ bool EpubReaderActivity::displayPageOnGrayCanvas(const Page& page, const int mar
 // Text only: the planes ride the glyph blit and record no image grays, so a page whose images take the gray pass keeps
 // the two-pass path, which draws them. Black & White images have no grays: their page goes one-pass like text.
 bool EpubReaderActivity::onePassTextFor(const Page& page) const {
-  return SETTINGS.onePassTextAa != 0 && getEffectiveTextAntiAliasing() && !imagesTakeGrayPass(page);
+  return getEffectiveFastTextAntiAliasing() && !imagesTakeGrayPass(page);
 }
 
 bool EpubReaderActivity::getEffectiveHyphenation() const {
@@ -6529,6 +6795,7 @@ void EpubReaderActivity::renderContents(RenderLock& lock, std::unique_ptr<Page> 
   // abandon-to-adjacent-section path, which reaches this Normal pass without going through
   // renderSectionBuildingPass()/displayBuildPage() where buildingPopupShown_ is otherwise reset.
   buildingPopupShown_ = false;
+  noteBuildThroughPage(*page, orientedMarginLeft, contentTop, lastRenderStats.textAntiAliasing);
   // Capture this page's refresh mode/byte NOW, before the lock is released and the deferred-AA
   // grayscale display overwrites the renderer's last-mode (which would otherwise mislabel the
   // page summary logged afterwards).
@@ -6641,8 +6908,9 @@ void EpubReaderActivity::renderContents(RenderLock& lock, std::unique_ptr<Page> 
   // display controller scans the old one. If a page turn fires during the
   // waveform it will clear preRenderedPage.ready and the stale pre-render
   // result is discarded — no correctness issue.
-  // Not during a build-through: on the X3 the post-waveform frame sync reads this very buffer
-  // when there is no second one (see BG_BUILD_THROUGH_PAGES).
+  // Not during a build-through: with no second buffer the post-waveform frame sync reads this very
+  // buffer, the X3's into its DTM1 and the X4's into RED, which the next FAST diffs against (see
+  // BG_BUILD_THROUGH_PAGES).
   if (glyphStarvedRedraw_) {
     // The page drew with gaps (above): the next pass draws it again, once this one has given its memory back, and not
     // as a pre-render, which would find no more memory than this pass did. Its AA is not worth waiting for.
@@ -7000,8 +7268,11 @@ void EpubReaderActivity::displayPreRenderedPage(const Page& page, const int orie
   if (aaPreempted) {
     LOG_DBG("ERS", "AA replay skipped: page preempted by navigation");
   }
-  if (!singlePushThisPage && !composedOnePassThisPage && !aaPreempted && getEffectiveTextAntiAliasing() &&
-      renderer.hasSecondaryBuffer() && !secondaryBufferDegraded_) {
+  const bool replayGray = !singlePushThisPage && !composedOnePassThisPage && !aaPreempted &&
+                          getEffectiveTextAntiAliasing() && renderer.hasSecondaryBuffer() && !secondaryBufferDegraded_;
+  noteBuildThroughPage(page, orientedMarginLeft, contentTop,
+                       singlePushThisPage || composedOnePassThisPage || replayGray);
+  if (replayGray) {
     const int fontId = getEffectiveReaderFontId();
     // Re-warm the page's glyph BITMAPS before the AA replay. The pre-render pass warmed
     // them, but background work since may have dropped or re-wired the cache (B's
@@ -7090,8 +7361,7 @@ bool EpubReaderActivity::hasPendingBackgroundWork() {
   if (section && section->hasActiveBuild()) return true;
   if (backgroundBuildState_ == BackgroundBuildState::Building) return true;
   // The look-ahead and the glyph store's room wait while the live bars are open (lookAheadMayRun).
-  if (!epub || !section || readerPhase_ != ReaderPhase::READING || backgroundWorkSuspended_)
-    return false;
+  if (!epub || !section || readerPhase_ != ReaderPhase::READING || backgroundWorkSuspended_) return false;
   if (sdFontSystem.ttfNeedsIdleRoom()) return true;  // a glyph-store step is due in idle time (room, or use counts)
   // Work that has not started yet but will on its own. Background-B waits out its quiet period
   // after a page appears (and rechecks its gates once a second) before it borrows the buffer; past

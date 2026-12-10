@@ -408,19 +408,13 @@ inline constexpr const char* kBookCacheStateFile = "opds_sync.json";
 
 class HalStorage {
  public:
-  bool openFileForRead(const char*, const std::string& path, HalFile& f) {
-    return f.openForRead(path);
-  }
+  bool openFileForRead(const char*, const std::string& path, HalFile& f) { return f.openForRead(path); }
   bool openFileForRead(const char* m, const char* path, HalFile& f) { return openFileForRead(m, std::string(path), f); }
-  bool openFileForWrite(const char*, const std::string& path, HalFile& f) {
-    return f.openForWrite(path);
-  }
+  bool openFileForWrite(const char*, const std::string& path, HalFile& f) { return f.openForWrite(path); }
   bool openFileForWrite(const char* m, const char* path, HalFile& f) {
     return openFileForWrite(m, std::string(path), f);
   }
-  bool openFileForUpdate(const char*, const std::string& path, HalFile& f) {
-    return f.openForUpdate(path);
-  }
+  bool openFileForUpdate(const char*, const std::string& path, HalFile& f) { return f.openForUpdate(path); }
   bool openFileForUpdate(const char* m, const char* path, HalFile& f) {
     return openFileForUpdate(m, std::string(path), f);
   }
@@ -470,24 +464,27 @@ class HalStorage {
     std::filesystem::rename(oldPath, newPath, ec);
     return !ec;
   }
-  bool removeDir(const char* path) {
+  bool removeDir(const char* path, const char* keepFile = nullptr) {
     std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-    return !ec;
-  }
-  bool removeDirKeeping(const char* path, const char* keepFile) {
-    if (!keepFile || !*keepFile) return removeDir(path);
-    const std::string kept = std::string(path) + "/" + keepFile;
+    if (!keepFile) {
+      std::filesystem::remove_all(path, ec);
+      return !ec;
+    }
+    // Mirrors lib/hal/HalStorage.cpp's keepFile path line for line.
+    const std::string dir(path);
+    const std::string kept = dir + "/" + keepFile;
+    const std::string stashed = dir + "." + keepFile + ".stashed";
     if (!exists(kept.c_str())) return removeDir(path);
-    const std::string stashed = std::string(path) + ".keep.tmp";
-    std::error_code ec;
+    if (exists(stashed.c_str())) remove(stashed.c_str());
     std::filesystem::rename(kept, stashed, ec);
     if (ec) return false;
     const bool wiped = removeDir(path);
-    mkdir(path, true);
+    if (!exists(dir.c_str()) && !mkdir(dir.c_str(), true)) return false;
     std::filesystem::rename(stashed, kept, ec);
+    if (ec) return false;
     return wiped;
   }
+  bool removeDirKeeping(const char* path, const char* keepFile) { return removeDir(path, keepFile); }
   using oflag_t = int;
   HalFile open(const char* path, oflag_t = O_RDONLY) {
     HalFile f;
@@ -519,7 +516,6 @@ class HalStorage {
     static HalStorage i;
     return i;
   }
-
 };
 
 #define Storage HalStorage::getInstance()

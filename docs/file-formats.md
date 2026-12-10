@@ -74,10 +74,10 @@ Every file in it has the format given here, behind a 512-byte header, and enciph
 | `thumb_*.bmp` | all | in the name | Cover thumbnails: [below](#cover-thumbnails) |
 | `cover.bmp` | all | none | The sleep screen's cover (`cover_crop.bmp` for an EPUB's cropped one) |
 | `.cover.bmp.t<n>.rows`, `.cover.bmp.t0m.rows` | all | `BRC` and a version byte (`1`) | The sleep cover's 2-bit rows as `Bitmap::readNextRow()` makes them, one file per tone mapping `<n>` and one for the 1-bit filters' black-and-white rows (`.cover_crop.bmp.t<n>.rows` beside the cropped one): [below](#sleep-picture-row-caches-rows) |
-| `book.bin` | EPUB | `BOOK_CACHE_VERSION` (19) | Metadata, spine and TOC: [below](#bookbin) |
+| `book.bin` | EPUB | `BOOK_CACHE_VERSION` (20) | Metadata, spine and TOC: [below](#bookbin) |
 | `fingerprint.bin`, `toc.retry` | EPUB | none | [below](#fingerprintbin-and-tocretry) |
 | `pagelist.bin` | EPUB | none | The printed-page list: [below](#pagelistbin) |
-| `css_rules.cache`, `css_bg.bin`, `css_fonts.bin` | EPUB | `CSS_CACHE_VERSION` (37), `BACKGROUND_IMAGES_FILE_VERSION` (1) | [below](#css_rulescache-css_bgbin-and-css_fontsbin) |
+| `css_rules.cache`, `css_bg.bin`, `css_fonts.bin` | EPUB | `CSS_CACHE_VERSION` (38), `BACKGROUND_IMAGES_FILE_VERSION` (1) | [below](#css_rulescache-css_bgbin-and-css_fontsbin) |
 | `spines/<n>/<spine>_<hash>.bin` | EPUB | `SECTION_FILE_VERSION` | Laid-out pages: [`section.bin`](#sectionbin) |
 | `spines/<n>/html_<spine>.bin` | EPUB | none | The spine item's inflated XHTML, banked by its build for the footnote pass and later builds, and by the next item's build for a heading file it carries (below); checked against the inflated size |
 | `pages.bin` | EPUB | `kFormatVersion` (1) in `SpinePageIndex.cpp`, plus the section version and property hash | Each spine item's page count and size under one render variant (`SpinePageIndex`), to count pages across a chapter split over several files. A carried heading file (below) is 0 pages and 0xFFFFFFFF bytes (`SpinePageIndex::kCarriedBytes`): a file of no pages to this firmware, "not recorded" to older firmware, which reads every 0-page entry so |
@@ -160,7 +160,7 @@ design record [design/cache-cipher.md](design/cache-cipher.md)):
 
 ## `book.bin`
 
-Written by `BookMetadataCache`. The version byte is `BOOK_CACHE_VERSION` in `lib/Epub/Epub/BookMetadataCache.cpp`; it is bumped when the layout or what it resolves changes, and an older cache is rebuilt on the next open. The pattern below matches version 19 (whose layout is version 18's).
+Written by `BookMetadataCache`. The version byte is `BOOK_CACHE_VERSION` in `lib/Epub/Epub/BookMetadataCache.cpp`; it is bumped when the layout or what it resolves changes, and an older cache is rebuilt on the next open. The pattern below matches version 20 (whose layout is version 18's).
 
 ImHex Pattern:
 
@@ -217,7 +217,7 @@ struct SpineEntry {
 // === TOC Entry Structure ===
 
 struct TocEntry {
-    String title [[comment("Chapter/section title")]];
+    String title [[comment("Chapter/section title, without soft hyphens (U+00AD)")]];
     String href [[comment("Resource path")]];
     String anchor [[comment("Fragment identifier")]];
     u8 level [[comment("Nesting level (0-255)"), color("95E1D3")]];
@@ -374,7 +374,7 @@ Two small files beside `book.bin` (`lib/Epub/Epub.cpp`).
 
 ## `css_rules.cache`, `css_bg.bin` and `css_fonts.bin`
 
-The book's compiled stylesheets, written by `CssParser` (`lib/Epub/Epub/css/`). `css_rules.cache` starts with a 14-byte header (`u8` version, `u16` rule count, `u32` selector candidates, `u32` unsupported-selector skips, `u8` flags, `u16` complex-table bytes), then the complex-rule table (compound, descendant and child selectors, which the hashed index cannot key; its layout is described at `CssParser::complexTable`), then the sorted `{hash, offset}` index, then the rule records (`u16` selector length, selector, `u16` source order, style payload), then the sheet table (since version 36). A length in a style payload is 16.16 fixed point (`i32`, value / 65536) and its unit byte; the font-size multiplier and the line-height are `TextScale` (`u32`, 2^-20ths of 1); all three were floats before version 37. A selector declared again after other rules, or at the start of the next stylesheet, has a record per declaration, so rules of equal specificity can apply in stylesheet order. A selector's element names are stored folded to lowercase and its class and id names as written (since version 33, #676): XHTML class and id names are case-sensitive, as Kindle, ADE and Readest match them, and a survey of 109 books found three where folding made two rules collide (`Dial`/`dial`, `TOC`/`toc`) and none that matched a rule only through the folding. The version byte is `CssParser::CSS_CACHE_VERSION` (37); the comment above it lists what each version changed. A file with another version is deleted and the CSS compiled again, and the book's section caches go with it. It is compiled into `css_rules.compile.tmp` first.
+The book's compiled stylesheets, written by `CssParser` (`lib/Epub/Epub/css/`). `css_rules.cache` starts with a 14-byte header (`u8` version, `u16` rule count, `u32` selector candidates, `u32` unsupported-selector skips, `u8` flags, `u16` complex-table bytes), then the complex-rule table (compound, descendant and child selectors, which the hashed index cannot key; its layout is described at `CssParser::complexTable`), then the sorted `{hash, offset}` index, then the rule records (`u16` selector length, selector, `u16` source order, style payload), then the sheet table (since version 36). A length in a style payload is 16.16 fixed point (`i32`, value / 65536) and its unit byte (`CssUnit`; vw, vh, vmin and vmax since version 38, read as pixels before); the font-size multiplier and the line-height are `TextScale` (`u32`, 2^-20ths of 1); all three were floats before version 37. A selector declared again after other rules, or at the start of the next stylesheet, has a record per declaration, so rules of equal specificity can apply in stylesheet order. A selector's element names are stored folded to lowercase and its class and id names as written (since version 33, #676): XHTML class and id names are case-sensitive, as Kindle, ADE and Readest match them, and a survey of 109 books found three where folding made two rules collide (`Dial`/`dial`, `TOC`/`toc`) and none that matched a rule only through the folding. The version byte is `CssParser::CSS_CACHE_VERSION` (38); the comment above it lists what each version changed. A file with another version is deleted and the CSS compiled again, and the book's section caches go with it. It is compiled into `css_rules.compile.tmp` first.
 
 The source order runs on across the book's stylesheets in the order they are compiled (the manifest's, then those found only in the archive), so each sheet owns one contiguous range of orders. The sheet table records each sheet's range and the sheets its `@import` rules name (`CssParser::sheetRanges`, `CssParser::sheetImports`), so that a chapter resolves against only the sheets its head links and what those import (`CssParser::scopeToSheets`; why, and when every sheet still applies: [design/stylesheet-scope.md](design/stylesheet-scope.md)). It is written last, after the index is patched, so a file that ends in a valid table is complete; one that does not is deleted when it is loaded, and the CSS compiled again. It is read with the index, onto the heap (8 B a sheet and an import). A path is hashed (`CssParser::sheetPathHash`, FNV-1a) as the book compiles it: unescaped and normalised, an import's url joined to its sheet's folder. A reader finds the table from the file's last two bytes:
 
@@ -410,7 +410,7 @@ count x {
 `css_fonts.bin` holds the book's `@font-face` rules (`CssParser::loadFontFaces`, read one at a time by `CssParser::nextFontFace`), in source order, for its embedded fonts: at most `MAX_FONT_FACES` (32). Absent when the book declares none.
 
 ```text
-u8  version             CSS_CACHE_VERSION (37)
+u8  version             CSS_CACHE_VERSION (38)
 then, to the end of the file, one record per face {
     u16 weight          font-weight, 100-900 (normal 400, bold 700)
     u8  italic          1 when font-style is not normal
@@ -678,7 +678,7 @@ produces; a power cut leaves at worst bytes nothing references.
 
 | Offset | Size | Contents |
 |---|---|---|
-| 0 | 4 KB sector | `Header`, written last at install: `u32` magic `CPTT`, `u16` version, `u16` header bytes, the set's 16-byte identity, the `Geometry` (style count, flags, the regions' offsets and sizes, `segmentBytes`; flag 0x01, `kFlagGdefKerning`: installed with GDEF-aware kerning, its byte reserved and zero before, so a store without it is installed again when a family's kerning depends on GDEF), 8 `StyleInfo` (a style block's offset, size, mode and file size; in SD mode also its file's stamp and its outlines, below), then `u32` FNV-1a over all of it |
+| 0 | 4 KB sector | `Header`, written last at install: `u32` magic `CPTT`, `u16` version, `u16` header bytes, the set's 16-byte identity, the `Geometry` (style count, flags, the regions' offsets and sizes, `segmentBytes`; flag 0x01, `kFlagGdefKerning`: installed with GDEF-aware kerning, its byte reserved and zero before, so a store without it is installed again when a family's kerning depends on GDEF; flag 0x02, `kFlagScriptKerning`: installed with the primary script's kern lookups first, so a store without it is installed again when a family's kerning the script tiers change), 8 `StyleInfo` (a style block's offset, size, mode and file size; in SD mode also its file's stamp and its outlines, below), then `u32` FNV-1a over all of it. The sector's last word, erased at install, is programmed `GDEF` once a store without flag 0x01 was found to hold no family whose kerning depends on GDEF, the word before it `SCRP` once one without flag 0x02 was found to hold none the script tiers change: later opens skip those checks |
 | 4 KB | 4 KB sector | The state: 32 face entries `{u32 face, u32 claimed}`, then the `u32` wipe word, then the rebuild journal: 479 entries `{u32 base, u32 done}` |
 | 64 KB | 64 KB pages | The style blocks, each family's styles in the set's order, each on its own page so one maps alone; the SD-mode blocks after every flash-mode one |
 | `indexOffset` | whole pages | Glyph index: 8-byte slots `{u32 key, u32 value}`, open addressing, at most 128 probes |

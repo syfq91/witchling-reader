@@ -28,6 +28,8 @@
 #include "fontIds.h"
 #include "network/MacFormat.h"
 #include "network/WifiApChoice.h"
+#include "network/WifiJoinTally.h"
+#include "util/QrUtils.h"
 
 namespace {
 
@@ -741,6 +743,11 @@ void WifiSelectionActivity::issueWifiBegin() {
   const unsigned long preBeginMs = millis() - connectionStartTime;
   LOG_DBG("WIFI", "WiFi.begin -> %s (scan=all-channel sorted-by-signal, pre-begin %lu ms)", selectedSSID.c_str(),
           preBeginMs);
+  if (state == WifiSelectionState::AUTO_CONNECTING) {
+    joinWatch.start();
+  } else {
+    joinWatch.stop();
+  }
   if (pwd) {
     WiFi.begin(selectedSSID.c_str(), pwd);
   } else {
@@ -794,6 +801,7 @@ void WifiSelectionActivity::checkConnectionStatus() {
 
   if (status == WL_CONNECTED) {
     // Successfully connected
+    joinWatch.stop();
     IPAddress ip = WiFi.localIP();
     char ipStr[16];
     snprintf(ipStr, sizeof(ipStr), "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
@@ -886,7 +894,12 @@ void WifiSelectionActivity::checkConnectionStatus() {
   const unsigned long timeout =
       state == WifiSelectionState::AUTO_CYCLING ? AUTO_CYCLE_TIMEOUT_MS : CONNECTION_TIMEOUT_MS;
 
-  if (status == WL_CONNECT_FAILED || status == WL_NO_SSID_AVAIL) {
+  const bool missing = joinWatch.networkMissing();
+  if (missing) {
+    LOG_INF("WIFI", "%s not found after %u sweeps (+%lu ms)", selectedSSID.c_str(),
+            static_cast<unsigned>(wifi_join::MISSING_AFTER_REPORTS), millis() - connectionStartTime);
+  }
+  if (status == WL_CONNECT_FAILED || status == WL_NO_SSID_AVAIL || missing) {
     // Stopped here too, not only on timeout: the core keeps retrying a failed connect by itself.
     abandonConnectAttempt();
     if (passwordLikelyWrong()) passwordSuspectSsid = selectedSSID;
@@ -937,6 +950,7 @@ void WifiSelectionActivity::checkConnectionStatus() {
 // next one. On a T5S3 with a rejected password the failures went on at 18, 23 and 35 s after the
 // 15 s timeout had already shown the error. issueWifiBegin() turns the retries back on.
 void WifiSelectionActivity::abandonConnectAttempt() {
+  joinWatch.stop();
   WiFi.setAutoReconnect(false);
   WiFi.disconnect();
 }

@@ -40,6 +40,8 @@
 #include "html/SettingsPageHtml.generated.h"
 #include "html/js/jszip_minJs.generated.h"
 #include "network/HttpDownloader.h"
+#include "network/WifiNetworkEdit.h"
+#include "util/OpdsLoginScope.h"
 #include "util/UrlUtils.h"
 
 // Log free heap + max contiguous block at a named point.
@@ -108,7 +110,6 @@ unsigned long wsLastCompleteAt = 0;
 String lastDeleteName;
 size_t lastDeleteCount = 0;
 unsigned long lastDeleteAt = 0;
-
 
 // An upload (HTTP or WebSocket) is written to <file>.part and takes the place of <file> only once
 // it has all arrived, so one that breaks off -- Wi-Fi gone, the browser closed, Back on the device
@@ -1963,8 +1964,9 @@ void CrossPointWebServer::handlePostWifiNetwork() {
     return;
   }
 
-  // The password field is optional in the JSON payload. When absent (vs. present but empty),
-  // preserve the existing password for updates. Empty passwords are valid for open networks.
+  // The password field is optional in the JSON payload. When absent (vs. present but empty), an
+  // update keeps the existing password if it keeps the SSID (WifiNetworkEdit). Empty passwords are
+  // valid for open networks.
   bool hasPasswordField = doc["password"].is<const char*>() || doc["password"].is<std::string>();
   std::string password = doc["password"] | std::string("");
 
@@ -1977,9 +1979,12 @@ void CrossPointWebServer::handlePostWifiNetwork() {
     }
 
     const std::string oldSsid = credentials[static_cast<size_t>(idx)].ssid;
-    if (!hasPasswordField) {
-      password = credentials[static_cast<size_t>(idx)].password;
+    const std::string& storedPassword = credentials[static_cast<size_t>(idx)].password;
+    if (!hasPasswordField && oldSsid != ssid && !storedPassword.empty()) {
+      LOG_INF("WEB", "Wi-Fi network %d renamed, stored password dropped", idx);
     }
+    password = WifiNetworkEdit::password(oldSsid, storedPassword, ssid,
+                                         hasPasswordField ? std::optional<std::string>(password) : std::nullopt);
 
     bool ok = true;
     if (oldSsid != ssid) {
@@ -2134,10 +2139,16 @@ void CrossPointWebServer::handlePostOpdsServer() {
       server->send(400, "text/plain", "Invalid server index");
       return;
     }
-    // Preserve existing password if not explicitly provided
+    // An edit that leaves the password out keeps the stored one, but only on the catalog's own origin:
+    // the API never returns a password, so whoever points the entry at another host could not see that
+    // the next browse would hand that host the login.
     if (!hasPasswordField) {
       const auto* existing = OPDS_STORE.getServer(static_cast<size_t>(idx));
-      if (existing) password = existing->password;
+      if (existing && OpdsLoginScope::reaches(existing->url, opdsServer.url)) {
+        password = existing->password;
+      } else if (existing && !existing->password.empty()) {
+        LOG_INF("WEB", "OPDS server %d moved to another origin, stored password dropped", idx);
+      }
     }
     if (password.size() > OpdsServerStore::MAX_PASSWORD_LENGTH) {
       server->send(400, "text/plain", "Password too long");
