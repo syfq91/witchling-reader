@@ -69,8 +69,8 @@ int progressBarPixelHeight(const uint8_t progressBar, const uint8_t thickness, c
   return std::max(0, reservedHeight - metrics.progressBarMarginTop);
 }
 
-int statusBarProgressPercent(const float bookProgress) {
-  return std::clamp(static_cast<int>(std::lround(bookProgress)), 0, 100);
+int statusBarProgressPercent(const ProgressPpb bookProgress) {
+  return std::clamp(bookProgress.percentHalfUp(), 0, 100);
 }
 
 constexpr int SYNC_INDICATOR_SIZE = 12;
@@ -478,11 +478,10 @@ void BaseTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std:
 
         // Calculate width based on aspect ratio, maintaining baseHeight
         if (imgWidth > 0 && imgHeight > 0) {
-          const float aspectRatio = static_cast<float>(imgWidth) / static_cast<float>(imgHeight);
-          bookWidth = static_cast<int>(baseHeight * aspectRatio);
+          bookWidth = baseHeight * imgWidth / imgHeight;
 
           // Ensure width doesn't exceed reasonable limits (max 90% of screen width)
-          const int maxWidth = static_cast<int>(rect.width * 0.9f);
+          const int maxWidth = rect.width * 9 / 10;
           if (bookWidth > maxWidth) {
             bookWidth = maxWidth;
           }
@@ -846,11 +845,11 @@ void BaseTheme::fillPopupProgress(const GfxRenderer& renderer, const Rect& layou
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);
 }
 
-void BaseTheme::drawStatusBar(GfxRenderer& renderer, const float bookProgress, const int currentPage,
+void BaseTheme::drawStatusBar(GfxRenderer& renderer, const ProgressPpb bookProgress, const int currentPage,
                               const int pageCount, const std::string& bookTitle, const std::string& chapterTitle,
                               const int paddingBottom, const bool isStarred, const std::string& printedPageLabel,
                               const bool fillMargin, const bool pageCountApproximate,
-                              const std::vector<float>& chapterMarkers, const bool lowMemory,
+                              const std::vector<ProgressPpb>& chapterMarkers, const bool lowMemory,
                               const bool fillFromRight) const {
   if (!SETTINGS.showStatusBar) {
     return;
@@ -896,8 +895,8 @@ void BaseTheme::drawStatusBar(GfxRenderer& renderer, const float bookProgress, c
       // Draw chapter markers for book progress bar
       if (!chapterMarkers.empty()) {
         int lastMarkerX = -100;
-        for (const float markerProg : chapterMarkers) {
-          const int offset = static_cast<int>(std::round(progressBarMaxWidth * markerProg));
+        for (const ProgressPpb markerProg : chapterMarkers) {
+          const int offset = static_cast<int>(markerProg.roundedPartOf(static_cast<uint32_t>(progressBarMaxWidth)));
           const int markerX = fillFromRight ? barMarginLeft + progressBarMaxWidth - offset : barMarginLeft + offset;
           if (markerX <= barMarginLeft || markerX >= barMarginLeft + progressBarMaxWidth) {
             continue;

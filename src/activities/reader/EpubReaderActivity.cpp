@@ -3179,8 +3179,9 @@ void EpubReaderActivity::currentSyncPosition(float& progression, std::string& ti
   if (!epub) return;
 
   if (section && section->pageCount > 0) {
-    const float chapterProg = static_cast<float>(section->currentPage) / static_cast<float>(section->pageCount);
-    progression = epub->calculateProgress(currentSpineIndex, chapterProg);
+    const ProgressPpb ppb =
+        epub->calculateProgress(currentSpineIndex, ProgressPpb::of(section->currentPage, section->pageCount));
+    progression = static_cast<float>(ppb.ppb()) / static_cast<float>(ProgressPpb::kWhole);
     const auto item = epub->getSpineItem(currentSpineIndex);
     reference = item.href;
     const int tocIdx = epub->getTocIndexForSpineIndex(currentSpineIndex);
@@ -3360,16 +3361,15 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
       break;
     }
     case EpubReaderMenuActivity::MenuAction::GO_TO_PERCENT: {
-      float bookProgress = 0.0f;
+      ProgressPpb bookProgress{0};
       {
         RenderLock lock(*this);
         if (epub && epub->getBookSize() > 0 && section && section->pageCount > 0) {
-          const float chapterProgress =
-              static_cast<float>(section->currentPage) / static_cast<float>(section->pageCount);
-          bookProgress = epub->calculateProgress(currentSpineIndex, chapterProgress) * 100.0f;
+          bookProgress =
+              epub->calculateProgress(currentSpineIndex, ProgressPpb::of(section->currentPage, section->pageCount));
         }
       }
-      const int initialPercent = clampPercent(static_cast<int>(bookProgress + 0.5f));
+      const int initialPercent = clampPercent(bookProgress.percentHalfUp());
       startActivityForResult(std::make_unique<EpubReaderPercentSelectionActivity>(renderer, mappedInput, initialPercent,
                                                                                   pageProgressionRtl_.load()),
                              [this](const ActivityResult& result) {
@@ -7333,7 +7333,7 @@ void EpubReaderActivity::appendDebugState(std::string& out) const {
   const ChapterPageSpan::Display chapter = chapterPageDisplay();
   snprintf(number, sizeof(number), "%d/%d%s", chapter.page, chapter.total, chapter.approximate ? "~" : "");
   appendField(out, "chapter_page", number);
-  snprintf(number, sizeof(number), "%.0f", statusBarBookPercent());
+  snprintf(number, sizeof(number), "%d", statusBarBookPercent().percentHalfEven());
   appendField(out, "percent", number);
   const FlowContext flow = section->flowContext();
   appendField(out, "flow", flow.vertical ? "vertical-rl" : "horizontal");
@@ -7440,8 +7440,8 @@ void EpubReaderActivity::restoreCurrentPageToBufferIfPreRendered() {
   usePreRenderedBuffer = false;
 }
 
-float EpubReaderActivity::statusBarBookPercent() const {
-  if (!section || !epub) return 0.0f;
+ProgressPpb EpubReaderActivity::statusBarBookPercent() const {
+  if (!section || !epub) return ProgressPpb{0};
   // Calculate progress in book. During an active section build pageCount only reflects pages
   // built so far, not the final chapter length, so show a byte-based estimate ("page X of ~Y")
   // instead of the misleading watermark. estimatedTotalPages() returns 0 while it's still too
@@ -7449,9 +7449,7 @@ float EpubReaderActivity::statusBarBookPercent() const {
   const bool building = section->hasActiveBuild();
   const int currentPage = section->currentPage + 1;
   const int displayPageCount = building ? section->estimatedTotalPages() : section->pageCount;
-  const float pageCount = static_cast<float>(displayPageCount);
-  const float sectionChapterProg = (pageCount > 0) ? (static_cast<float>(currentPage) / pageCount) : 0;
-  return epub->calculateProgress(currentSpineIndex, sectionChapterProg) * 100;
+  return epub->calculateProgress(currentSpineIndex, ProgressPpb::of(currentPage, displayPageCount));
 }
 
 std::string EpubReaderActivity::chapterTitle() const {
@@ -7468,7 +7466,7 @@ void EpubReaderActivity::renderStatusBar() const {
     return;
   }
 
-  const float bookProgress = statusBarBookPercent();
+  const ProgressPpb bookProgress = statusBarBookPercent();
   // The page counter and the chapter progress bar count the whole TOC chapter, which can span
   // several spine items (#325). The book percentage above stays per spine.
   const ChapterPageSpan::Display chapter = chapterPageDisplay();
@@ -7485,7 +7483,7 @@ void EpubReaderActivity::renderStatusBar() const {
                                            : std::string();
   const bool lowMemory = (section != nullptr) && (memoryDegradedPage(currentSpineIndex, section->currentPage) ||
                                                   glyphStarvedPage(currentSpineIndex, section->currentPage));
-  const auto& markers = epub ? epub->getChapterProgressMarkers() : std::vector<float>{};
+  const auto& markers = epub ? epub->getChapterProgressMarkers() : std::vector<ProgressPpb>{};
   GUI.drawStatusBar(renderer, bookProgress, chapter.page, chapter.total, bookTitle, chapterTitle, 0, isStarred,
                     printedPageLabel, /*fillMargin=*/true, /*pageCountApproximate=*/chapter.approximate, markers,
                     lowMemory, /*fillFromRight=*/pageProgressionRtl_.load());
@@ -8072,20 +8070,20 @@ void EpubReaderActivity::openReaderMenu() {
 
   int currentPage = 0;
   int totalPages = 0;
-  float bookProgress = 0.0f;
+  ProgressPpb bookProgress{0};
   bool isCurrentPageStarred = false;
   {
     RenderLock lock(*this);
     currentPage = section ? section->currentPage + 1 : 0;
     totalPages = section ? section->pageCount : 0;
     if (epub->getBookSize() > 0 && section && section->pageCount > 0) {
-      const float chapterProgress = static_cast<float>(section->currentPage) / static_cast<float>(section->pageCount);
-      bookProgress = epub->calculateProgress(currentSpineIndex, chapterProgress) * 100.0f;
+      bookProgress =
+          epub->calculateProgress(currentSpineIndex, ProgressPpb::of(section->currentPage, section->pageCount));
     }
     isCurrentPageStarred = section && bookmarkStore.has(static_cast<uint16_t>(currentSpineIndex),
                                                         static_cast<uint16_t>(section->currentPage));
   }
-  const int bookProgressPercent = clampPercent(static_cast<int>(bookProgress + 0.5f));
+  const int bookProgressPercent = clampPercent(bookProgress.percentHalfUp());
 
   // Show the "Go to printed page" item only when this book has at least one integer-labelled
   // entry in pagelist.bin. Roman-only or empty page lists are excluded — the numeric input

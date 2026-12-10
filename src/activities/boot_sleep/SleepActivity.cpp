@@ -9,6 +9,7 @@
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <I18n.h>
+#include <ImageScale.h>
 #include <Memory.h>
 #include <PngStreamDecoder.h>
 #include <Serialization.h>
@@ -224,12 +225,10 @@ bool renderPngSleepScreen(const std::string& filename, GfxRenderer& renderer) {
   ImageDimensions srcDims{};
   if (!cachePath.empty() && PngToFramebufferConverter::getDimensionsStatic(filename, srcDims) && srcDims.width > 0 &&
       srcDims.height > 0) {
-    const float scaleX = static_cast<float>(pageWidth) / srcDims.width;
-    const float scaleY = static_cast<float>(pageHeight) / srcDims.height;
-    float scale = (scaleX < scaleY) ? scaleX : scaleY;
-    if (scale > 1.0f) scale = 1.0f;
-    cacheW = std::max(1, static_cast<int>(srcDims.width * scale));
-    cacheH = std::max(1, static_cast<int>(srcDims.height * scale));
+    const ImageScale scale =
+        ImageScale::smaller(ImageScale::fit(srcDims.width, srcDims.height, pageWidth, pageHeight), ImageScale());
+    cacheW = std::max(1, scale.apply(srcDims.width));
+    cacheH = std::max(1, scale.apply(srcDims.height));
     // The decoder draws at config.x/config.y (0,0 here) and caches with that same
     // origin, so the replay must not re-centre or the image would shift.
     cacheX = config.x;

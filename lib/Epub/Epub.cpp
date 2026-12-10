@@ -582,7 +582,6 @@ bool Epub::computeZipFingerprint(uint64_t* out) const {
   return true;
 }
 
-
 namespace {
 constexpr uint32_t FINGERPRINT_MAGIC = 0x31504658;  // "XFP1": the fingerprint alone
 // "XFP2": the fingerprint, then the archive's facts (size, central-directory offset and size, entry count, modify
@@ -2583,14 +2582,7 @@ ProgressPpb Epub::calculateProgress(const int currentSpineIndex, const ProgressP
                              static_cast<uint32_t>(bookSize), inSpine);
 }
 
-// Fork: float progress for the chapter-marker status bar.
-float Epub::calculateProgress(const int currentSpineIndex, const float currentSpineRead) const {
-  const ProgressPpb ppb =
-      calculateProgress(currentSpineIndex, ProgressPpb::of(static_cast<int64_t>(currentSpineRead * 1000000.0f), 1000000));
-  return static_cast<float>(ppb.ppb()) / static_cast<float>(ProgressPpb::kWhole);
-}
-
-const std::vector<float>& Epub::getChapterProgressMarkers() const {
+const std::vector<ProgressPpb>& Epub::getChapterProgressMarkers() const {
   if (chapterProgressMarkersLoaded) {
     return chapterProgressMarkers;
   }
@@ -2614,8 +2606,8 @@ const std::vector<float>& Epub::getChapterProgressMarkers() const {
     for (int i = 0; i < tocCount; i++) {
       const int spineIndex = getSpineIndexForTocIndex(i);
       if (spineIndex >= 0 && spineIndex < spineCount) {
-        const float prog = calculateProgress(spineIndex, 0.0f);
-        if (prog > 0.005f && prog < 0.995f) {
+        const ProgressPpb prog = calculateProgress(spineIndex, ProgressPpb{0});
+        if (prog.ppb() > ProgressPpb::kWhole / 200 && prog.ppb() < ProgressPpb::kWhole - ProgressPpb::kWhole / 200) {
           chapterProgressMarkers.push_back(prog);
         }
       }
@@ -2623,8 +2615,8 @@ const std::vector<float>& Epub::getChapterProgressMarkers() const {
   } else if (spineCount > 1) {
     chapterProgressMarkers.reserve(std::min(spineCount, 500));
     for (int i = 0; i < spineCount; i++) {
-      const float prog = calculateProgress(i, 0.0f);
-      if (prog > 0.005f && prog < 0.995f) {
+      const ProgressPpb prog = calculateProgress(i, ProgressPpb{0});
+      if (prog.ppb() > ProgressPpb::kWhole / 200 && prog.ppb() < ProgressPpb::kWhole - ProgressPpb::kWhole / 200) {
         chapterProgressMarkers.push_back(prog);
       }
     }
@@ -2633,7 +2625,11 @@ const std::vector<float>& Epub::getChapterProgressMarkers() const {
   if (!chapterProgressMarkers.empty()) {
     std::sort(chapterProgressMarkers.begin(), chapterProgressMarkers.end());
     chapterProgressMarkers.erase(std::unique(chapterProgressMarkers.begin(), chapterProgressMarkers.end(),
-                                             [](const float a, const float b) { return std::abs(a - b) < 0.001f; }),
+                                             [](const ProgressPpb a, const ProgressPpb b) {
+                                               const uint32_t diff =
+                                                   a.ppb() > b.ppb() ? a.ppb() - b.ppb() : b.ppb() - a.ppb();
+                                               return diff < ProgressPpb::kWhole / 1000;
+                                             }),
                                  chapterProgressMarkers.end());
   }
 

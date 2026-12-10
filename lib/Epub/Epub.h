@@ -84,7 +84,7 @@ class Epub {
   mutable uint64_t zipFingerprint_ = 0;
   mutable bool zipFingerprintComputed_ = false;
   mutable bool zipFingerprintValid_ = false;
-  mutable std::vector<float> chapterProgressMarkers;
+  mutable std::vector<ProgressPpb> chapterProgressMarkers;
   mutable bool chapterProgressMarkersLoaded = false;
   // Session cache of the archive's EOCD details, harvested from the first successful ZipFile operation
   // and seeded into every later instance so the per-instance EOCD scan runs
@@ -470,9 +470,8 @@ class Epub {
   // How far through the book a point `inSpine` of the way through spine item `currentSpineIndex` lies, weighed by
   // the items' inflated bytes.
   ProgressPpb calculateProgress(int currentSpineIndex, ProgressPpb inSpine) const;
-  // Fork: float progress for the chapter-marker status bar.
-  float calculateProgress(int currentSpineIndex, float currentSpineRead) const;
-  const std::vector<float>& getChapterProgressMarkers() const;
+  // Chapter-start positions for the status bar's markers, in billionths of the book.
+  const std::vector<ProgressPpb>& getChapterProgressMarkers() const;
   CssParser* getCssParser() const { return cssParser.get(); }
   // Load (or build) the image manifest. Call after load() when images will be rendered.
   // Skipping this is valid for text-only or placeholder rendering modes.

@@ -4,6 +4,7 @@ add_executable(StatusBarSettingsTest
 
 target_include_directories(StatusBarSettingsTest PRIVATE
   ${REPO_ROOT}/src
+  ${REPO_ROOT}/lib/EpdFont
   ${REPO_ROOT}/test/shims
 )
 
