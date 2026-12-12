@@ -10,7 +10,8 @@ number ("rule 4"). Keep those numbers when editing; add new sections at the end.
 logs these conclusions came from (this file before October 2026, `docs/memory-audit-2026-09.md`,
 `docs/heap-work-handover-2026-08-10.md`) are in git history.
 
-Scope: the ESP32-C3 boards (X3, X4), which have no PSRAM. The ESP32-S3 boards (X4 Pro, T5S3, Murphy M3) have
+Scope: the ESP32-C3 boards (X3, X4), which have no PSRAM. The ESP32-S3 boards (X4 Pro, T5S3, Murphy M3,
+BOOX Picco, X4 Classic, EEGO A4 and the experimental Sticky) have
 8 MB of PSRAM with `CONFIG_SPIRAM_USE_MALLOC` and a 4 KB `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL`
 threshold, so large allocations land in PSRAM there and the budget below does not bind. The code
 and the rules are shared, so new code must still follow them.
@@ -171,7 +172,7 @@ is the CSS ruleset, the feed chunk and the SAX state (10,844 B on the X3's shape
 1. the open page block: every line's `TextBlock` bytes, from a page's first line to `emitPage()`
    (`ChapterHtmlSlimParser::ensurePageBlock`);
 2. a shaping call's block above it (`IndicShaper::CallMemory`, about 6.3 KB and 7 B a token byte),
-   for one Indic or Arabic token's `ot::shape`, released before any of its glyphs is looked up;
+   for one Indic, Arabic or Myanmar (`RunKind::Myanmar`) token's `ot::shape`, released before any of its glyphs is looked up;
 3. the TrueType miss scope (§9.7), for one glyph lookup;
 4. the bidi workspace (`BidiLine::ArenaWorkspace`, about 7.4 KB), for one line pass of a bidi paragraph. A paragraph that
    shapes (Arabic, or Indic words inside a right-to-left paragraph) shapes all its tokens first and borrows the workspace
@@ -186,7 +187,7 @@ manifest's probe (8.7 KB) and its deferred header walk (16.9 KB, a second stage 
 Image decodes never run during a build: a mid-build draw uses placeholders, and the warm pass
 refuses a live build's arena.
 
-**The free tail.** The word-shaping cache (`WordShapeCache`) keeps the build's shaped Indic and Arabic words in
+**The free tail.** The word-shaping cache (`WordShapeCache`) keeps the build's shaped Indic, Arabic and Myanmar words in
 the arena's top 16 KB, `[capacity - 16 KB, capacity)`, which the arena still counts as free. It
 costs no other user any room:
 
@@ -228,7 +229,7 @@ Arena instances:
 | Font selector previews | lent framebuffer | the framebuffer size | one preview font | `FontSelectionActivity::lendPreviewArena`, `SdCardFont::useArena` |
 | Dictzip lookup | lent framebuffer | the framebuffer size | one dictionary lookup | `LentLookupScratch` (`DictionaryWordSelectActivity`), `Dictionary::useInflateArena` |
 | Book search | lent framebuffer | the framebuffer size | one chapter | `BookSearchActivity` (`BookSearch::ChapterSearch`) |
-| Bookmark text anchors | lent framebuffer | the framebuffer size | one chapter parse | `LentSecondary` in `EpubReaderActivity`, `StarAnchoring::parseNext` / `textOffset` (`ChapterXPathIndexer`) |
+| Bookmark text anchors | lent framebuffer | the framebuffer size | one chapter parse | `ScratchLend` in `EpubReaderActivity`, `StarAnchoring::parseNext` / `textOffset` (`ChapterXPathIndexer`) |
 | TrueType miss memory | a build's arena, lent | the scratch block and page cache (§9.7) | one glyph lookup | `glyph_miss::Scope`: `Section::stepSectionBuild`, `EpubReaderActivity::displayBuildPage`, the ladder's light relief |
 | Word-shaping cache | the free tail of a lent build arena | `WordShapeCache::kWordCacheBytes` (16 KB), 128 sets of two 64 B ways; 128 KB on the S3 boards' 256 KB PSRAM arena (`kLargeWordCacheBytes`) | one parse, emptied whenever an allocation reaches it | `WordShapeCache`, owned by `ChapterHtmlSlimParser` |
 
@@ -614,7 +615,7 @@ Borrow (the lent region becomes an arena):
   (`BookSearch::ChapterSearch`), under the render lock, given back before the list draws. With
   nothing to lend, the chapter is searched on the heap.
 - The bookmarks' text anchors (`StarAnchoring`, `EpubReaderActivity::stepStarredPages`): the
-  KOReader XPath mappers (`ChapterXPathIndexer`) parse a chapter in the lent region (`LentSecondary`),
+  KOReader XPath mappers (`ChapterXPathIndexer`) parse a chapter in the lent region (`ScratchLend`),
   at most one chapter per idle step. The mappers take the region as an option; KOReader sync's own
   push and pull still map on the heap.
 
@@ -870,9 +871,11 @@ heap during a build from 12.9–17.0 KB to 27.8–32.0 KB, with the scratch bloc
 
 A resident build, the X4's in-place build that keeps the secondary buffer and runs on the owned 10 KB arena (§9.2),
 lends the misses nothing, so each slice that misses makes at least the scratch block, and in SD mode the page cache,
-on the heap. A book whose language is written with the CJK repertoire (`TypographyProfile::cjkRepertoire`) and whose
-fonts are a TrueType set therefore never builds in place (`InPlaceBuildGate::admitsResident`): it borrows the buffer
-from the start, and its misses draw in the lent region. Measured on the X4 (2026-10-23, chapters of 1.5–9.6 KB admitted
+on the heap. A book whose language is written with the CJK repertoire (`TypographyProfile::cjkRepertoire`) or a shaped
+script (`TypographyProfile::shapedScript`: Indic, Arabic, Myanmar) and whose
+fonts are a TrueType set therefore never builds in place (`InPlaceBuildGate::admitsResident`, `cjkTrueType` and
+`shapedTrueType`): it borrows the buffer from the start, so glyph misses and shaping calls/plans draw in the lent
+region rather than the heap. Measured on the X4 (2026-10-23, chapters of 1.5–9.6 KB admitted
 at about 67.7 KB free): with the glyph store empty, the first miss took 22,792 B of heap for a CFF family's 17,408 +
 4,204 B, the heap-backed SAX state held another 9.7 KB, and every build fell to 8–20 KB, under the parser's hard floor
 or the between-slice guard (`RESIDENT_BUILD_ABORT_*`), and was thrown away for a borrowed rebuild, once or twice per
@@ -888,9 +891,10 @@ the store empty and full, without the indexing popup a borrowed build draws firs
 On the C3, code linked into IRAM (`.iram0.text`) is carved from the same internal SRAM as the heap: the heap starts
 where IRAM ends, rounded up to 512 B. Every kilobyte of IRAM is a kilobyte of heap at boot.
 
-**What the C3 links into IRAM.** The prebuilt Arduino libraries' `sections.ld` kept all of FreeRTOS, the ring buffers
-and the (unused) RMT interrupt handlers there. The C3 envs link with `ld/esp32c3-iram-budget/sections.ld` instead,
-which moves:
+**What the C3 links into IRAM.** The stock Arduino libraries' `sections.ld` kept all of FreeRTOS, the ring buffers
+and the (unused) RMT interrupt handlers there. C3 environments now rebuild the Arduino core's ESP-IDF libraries from
+source via `[firmware_tuned]` `custom_sdkconfig` (`platformio.ini`, see [design/c3-core-rebuild.md](design/c3-core-rebuild.md)),
+and link with `ld/esp32c3-iram-budget/sections.ld` patched onto that rebuilt core, which moves:
 
 | Code | IRAM before | after |
 |---|---|---|
@@ -903,12 +907,13 @@ functions freed 4 KB more, and made every chapter build 2.4-4% slower: the calls
 access, render and loop turn (queue send/receive, semaphores and recursive mutexes, task notifications, scheduler
 suspend/resume) stay in IRAM through `tools/iram-budget/keep_in_iram.txt`.
 
-**How it is made.** `tools/iram-budget/gen_sections_ld.py` runs ESP-IDF's own ldgen, at the IDF commit the prebuilt
-libraries were built from, against those libraries, with the linker-only Kconfig options of
-`tools/iram-budget/options.txt` flipped and the keep list's fragment entries dropped. Nothing is recompiled. The
-generated script is checked in; `scripts/iram_budget.py` (a post: script, C3 envs only) swaps it into the link.
+**How it is made.** `tools/iram-budget/gen_sections_ld.py` runs ESP-IDF's own ldgen against the C3 core's libraries
+(rebuilt from source under `[firmware_tuned]` `custom_sdkconfig`), with the linker-only Kconfig options of
+`tools/iram-budget/options.txt` flipped and the keep list's fragment entries dropped. The
+generated script is checked in; `scripts/iram_budget.py` (a post: script, C3 envs only) swaps it into the link in place
+of the rebuilt core's `sections.ld`.
 
-**After a platform update.** The generated script records the sha256 of the platform `sections.ld` it was derived
+**After a platform or `custom_sdkconfig` update.** The generated script records the sha256 of the core's `sections.ld` it was derived
 from, and `scripts/iram_budget.py` stops the build when the installed one differs (or the flash mode is not DIO).
 Regenerate: update the IDF commit in `tools/iram-budget/fetch_idf.sh` to the one in
 `framework-arduinoespressif32-libs/versions.txt`, fetch, run `gen_sections_ld.py --check` (it must reproduce the

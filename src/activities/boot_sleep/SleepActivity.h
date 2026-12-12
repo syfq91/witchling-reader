@@ -15,6 +15,7 @@ class SleepActivity final : public Activity {
 
  private:
   void renderSleepScreen();
+  void readPanelVcom() const;
   void renderDefaultSleepScreen() const;
   void renderCustomSleepScreen() const;
   void renderCoverSleepScreen() const;

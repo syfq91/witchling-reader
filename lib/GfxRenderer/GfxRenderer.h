@@ -22,6 +22,7 @@ class Shaped;
 #include "Bitmap.h"
 #include "FontLookup.h"
 #include "GrayLevelQuantizer.h"
+#include "PanelCorners.h"
 #include "RefreshPolicy.h"
 #include "ScaledGlyphResample.h"
 #include "TextWrap.h"
@@ -569,6 +570,14 @@ class GfxRenderer {
   // FreeInkDisplay::borrowSecondaryBuffer.
   uint8_t* borrowSecondaryBuffer(size_t* size) const { return display.borrowSecondaryBuffer(size); }
   bool returnSecondaryBuffer() const { return display.returnSecondaryBuffer(); }
+  // HalDisplay::lendScratch, through ScratchLend.h. Keeping the displayed frame moves the framebuffer, so the cached
+  // pointer follows.
+  uint8_t* lendScratch(const HalDisplay::LendKeeps keeps, size_t* size) const {
+    uint8_t* lent = display.lendScratch(keeps, size);
+    frameBuffer = display.getFrameBuffer();
+    return lent;
+  }
+  bool endScratchLend(const HalDisplay::WriteBufferHolds holds) const { return display.endScratchLend(holds); }
   // HalDisplay::borrowSecondaryBufferDuringRefresh. The lend can move the framebuffer, so the cached pointer follows.
   uint8_t* borrowSecondaryBufferDuringRefresh(size_t* size) const {
     uint8_t* lent = display.borrowSecondaryBufferDuringRefresh(size);
@@ -656,6 +665,11 @@ class GfxRenderer {
   // The same in an EXPLICIT orientation, for geometry that must not follow the live frame (the held one while a
   // vertical page draws in the turned frame).
   void getOrientedViewableTRBL(Orientation o, int* outTop, int* outRight, int* outBottom, int* outLeft) const;
+
+  // The panel's rounded corners in the current orientation: all 0 on a board with square ones.
+  PanelCorners::Radii getPanelCorners() const;
+  // What a row of chrome from `y`, `height` tall, keeps clear of the left and right edges because of them.
+  PanelCorners::Sides getCornerClearance(int y, int height) const;
 
   // Extra bezel inset the reader has asked for, on top of whatever the board profile declares.
   //

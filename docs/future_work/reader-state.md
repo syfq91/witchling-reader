@@ -74,14 +74,15 @@ Left over:
   fingerprint and its page count both match (`standsIn()` in `StarAnchoring.cpp`). A rebuild that keeps both but
   breaks its pages elsewhere leaves bookmarks on their old page numbers. Next step: compare the page's visible-text
   offset (`Section::getVisibleTextOffsetForPage`) with the stored one when the chapter loads.
-- **The X3 has not run it.** The parse borrows the secondary framebuffer at idle (`LentSecondary` in
+- **The X3 has not run it.** The parse borrows the secondary framebuffer at idle (`ScratchLend` in
   `stepStarredPages()`); device results so far are Murphy and Picco. On the X3, check a large chapter's `STAR` parse
   time and the ghosting of the next page turn after a bookmark is named.
 
 ## Back after a TOC, bookmark or percent jump (CrossPoint #4239): decide
 
-The link Back stack (`EpubLinkBackStack.h`, persisted in `linkstack.bin`) is pushed only when a link is followed
-(`EpubReaderActivity::pushLinkOrigin()`) and is never cleared by a jump from the table of contents, a chapter skip,
-Go to % or a bookmark. Back then still returns to an older link's origin. Choices: (a) keep that (today), (b) clear
-the stack on such a jump (upstream), or (c) push the jump's origin, as KOReader's "go back" does. The return-on-backlink
-part of the PR we have (`EpubLinkBackStack::returnDepth`). crosspoint-reader #4239, Erica Jensen (@hooligan333).
+The link Back stack (`EpubLinkBackStack.h`, persisted in `linkstack.bin`) is pushed when a link is followed and, once,
+when a book search shows its first hit (`EpubReaderActivity::pushLinkOrigin()`), and is never cleared by a jump from the
+table of contents, a chapter skip, Go to % or a bookmark. Back then still returns to an older link's origin. Choices:
+(a) keep that (today), (b) clear the stack on such a jump (upstream), or (c) push the jump's origin, as KOReader's "go
+back" does. The return-on-backlink part of the PR we have (`EpubLinkBackStack::returnDepth`). crosspoint-reader #4239,
+Erica Jensen (@hooligan333).

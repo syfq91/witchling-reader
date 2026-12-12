@@ -10,6 +10,7 @@
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Memory.h>
+#include <RecordFile.h>
 #include <SidecarFiles.h>
 #include <Utf8.h>
 #include <Xtc.h>
@@ -695,7 +696,7 @@ bool FileBrowserActivity::removeDirRecursive(const std::string& fullPath) {
   if (!file.isDirectory()) {
     file.close();
     if (!Storage.remove(fullPath.c_str())) return false;
-    clearBookCacheIfNeeded(fullPath);
+    clearBookCacheIfNeeded(fullPath, BookCache::Keep::Nothing);
     return true;
   }
   file.close();
@@ -749,7 +750,7 @@ bool FileBrowserActivity::removeDirRecursive(const std::string& fullPath) {
           dir.close();
           return false;
         }
-        clearBookCacheIfNeeded(entryPath);
+        clearBookCacheIfNeeded(entryPath, BookCache::Keep::Nothing);
       }
     }
     dir.close();
@@ -1754,13 +1755,10 @@ void FileBrowserActivity::doMarkAsRead(const std::string& fullPath) {
     return;
   }
 
-  FsFile f;
-  if (!Storage.openFileForWrite("FBR", cachePath + "/progress.bin", f)) {
+  if (!RecordFile::write("FBR", cachePath + "/progress.bin", data, dataLen)) {
     LOG_ERR("FBR", "Failed to write progress for mark-as-read: %s", fullPath.c_str());
     return;
   }
-  f.write(data, dataLen);
-  f.close();
   LOG_INF("FBR", "Marked as read: %s", fullPath.c_str());
 
   // Series/index/author unknown without loading — findNextBook falls back to alphabetical order.
@@ -1875,7 +1873,7 @@ void FileBrowserActivity::doRemove(const std::string& fullPath, const std::strin
                                // only once the book has.
                                deleted = Storage.remove(fullPath.c_str());
                                if (deleted) {
-                                 clearBookCacheIfNeeded(fullPath);
+                                 clearBookCacheIfNeeded(fullPath, BookCache::Keep::Nothing);
                                  if (withSidecars && !SidecarFiles::removeAll(fullPath)) {
                                    LOG_ERR("FBR", "Deleted %s but not all of its sidecars", fullPath.c_str());
                                  }

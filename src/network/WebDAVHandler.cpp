@@ -408,7 +408,7 @@ void WebDAVHandler::handlePut(WebServer& s) {
     return;
   }
 
-  clearBookCacheIfNeeded(path);
+  clearBookCacheIfNeeded(path, BookCache::Keep::ReadingState);
   s.send(_putExisted ? 204 : 201);
   LOG_DBG("DAV", "PUT complete: %s", path.c_str());
 }
@@ -561,8 +561,8 @@ void WebDAVHandler::handleMove(WebServer& s) {
   // move fails. It used to be removed first, so a failed move lost it.
   const bool success = FileReplace::replace(srcPath.c_str(), dstPath.c_str());
   if (success) {
-    // The book replaced takes its reading state with it, once it really is gone.
-    if (dstExists) clearBookCacheIfNeeded(dstPath);
+    // The reading state of the book replaced stays for the one that takes its place.
+    if (dstExists) clearBookCacheIfNeeded(dstPath, BookCache::Keep::ReadingState);
     s.send(dstExists ? 204 : 201);
   } else {
     s.send(500, "text/plain", "Move failed");
@@ -667,10 +667,10 @@ void WebDAVHandler::handleCopy(WebServer& s) {
   if (!dstFile.close()) copyOk = false;
 
   if (copyOk && FileReplace::replace(tempPath.c_str(), dstPath.c_str())) {
-    // As after a PUT: what the reader kept for a book at this path (position, bookmarks, laid-out
-    // chapters) is not about these bytes. A book copied over another used to keep the other's.
+    // As after a PUT: the laid-out chapters and the covers kept for a book at this path are not
+    // about these bytes. A book copied over another used to keep the other's. Where it was left stays.
     // Ported from crosspoint-reader PR #4472 by Justin Mitchell (@itsthisjustin).
-    clearBookCacheIfNeeded(dstPath);
+    clearBookCacheIfNeeded(dstPath, BookCache::Keep::ReadingState);
     s.send(dstExists ? 204 : 201);
   } else {
     Storage.remove(tempPath.c_str());

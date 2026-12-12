@@ -91,11 +91,14 @@ set(BIDI_LAYOUT_INCLUDES
   ${REPO_ROOT}/lib/GfxRenderer
 )
 
+include_directories(AFTER ${REPO_ROOT}/lib/ImageOps/include)
+
 add_library(crosspoint_test_common INTERFACE)
 target_include_directories(crosspoint_test_common INTERFACE
   ${REPO_ROOT}
   ${REPO_ROOT}/lib
   ${REPO_ROOT}/lib/EpdFont
+  ${REPO_ROOT}/lib/ImageOps/include
 )
 target_compile_options(crosspoint_test_common INTERFACE
   -Wall
