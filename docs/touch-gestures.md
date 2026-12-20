@@ -43,6 +43,8 @@ the grid and answer only to a **hold**, never a tap — so no tap changes meanin
 | Tap centre | Reader bars (More opens the reader menu) |
 | Tap the status bar | Reader bars, before the column test (TapZones::statusBandFor) |
 | Tap top / bottom | *(nothing — reserved for vertical gestures)* |
+| Hold a link | The same as tapping it: a note opens in the footnote sheet, any other link is followed |
+| Hold a word | Dictionary: looks that word up (Long tap on text) |
 | Hold left / right column | Previous / Next chapter |
 | Hold centre | Dictionary |
 | Hold bottom | Toggle bookmark |
@@ -52,6 +54,12 @@ the grid and answer only to a **hold**, never a tap — so no tap changes meanin
 
 The corner squares are one eighth of the screen's shorter side, so they are square and
 the same physical size whichever way you hold the device.
+
+A hold on a link or a word goes to the link or the word, not to the zone around it; the
+corners still go first. A hold on a margin, a blank line or a picture is the zone's.
+**Long tap on text** is its own row under **Gesture actions**: set it to *Zone's action*
+and a hold on a word does what its zone does. With no dictionary chosen, a hold on a word
+is the zone's as well.
 
 > The reading light is the one control the brightness swipes cannot reach. Swiping down
 > only dims to a minimum, and swiping up on an unlit screen turns the light *on* — so
@@ -70,12 +78,12 @@ your finger on the control you want, then move — you never have to judge dista
 ```
  +---------------------------------+
  |    top edge: reading light      |
- +-----+---------------------+-----+
- |     |                     |     |
- |Bright|   < 10 pages >     |Warmth|
- | ness |                    |      |
- |     |                     |     |
- +-----+---------------------+-----+
+ +---------+-------------+---------+
+ | Bright- |  (vertical  | Warmth  |
+ |  ness   |   nothing)  |  ↑ / ↓  |
+ |  ↑ / ↓  |             |         |
+ | < 10p > |  < page >   | < 10p > |
+ +---------+-------------+---------+
  |   bottom edge: reader bars      |
  +---------------------------------+
 ```
@@ -88,7 +96,7 @@ your finger on the control you want, then move — you never have to judge dista
 | Swipe up / down in the **right edge** column | Light warmer / cooler |
 | Swipe **sideways** inside the left (back) column | Skip 10 pages back |
 | Swipe **sideways** inside the right (forward) column | Skip 10 pages forward |
-| Swipe left / right elsewhere | Next / Previous page *(in Swipe reading mode)* |
+| Swipe left / right elsewhere | Next / Previous page *(in Swipe or Tap Zones + Swipe reading mode)* |
 
 The left and right columns stop short of the top and bottom bands, so a swipe starting
 in a corner cannot mean two things at once.
@@ -101,9 +109,9 @@ means *back*, so a tap there goes back one page and a sideways flick in either d
 that column goes back ten (matching **Swipe sideways, left zone** and **Swipe sideways, right zone**).
 Every gesture above is the default and can be amended individually under **Settings → Controls → Gesture actions**.
 
-| Swipe zones (`Gesture overview`, 2 / 3) | Reading light drawer (swipe down from top edge) |
+| Swipe zones | Reading light drawer (swipe down from top edge) |
 | --- | --- |
-| <img src="images/touch/gesture-overview-swipes.png" width="220" alt="Gesture overview page 2 of 3 on a BOOX Picco showing Swipe zones."> | <img src="images/touch/light-panel.png" width="220" alt="The Reading light drawer pulled down over Moby-Dick on a BOOX Picco showing Brightness, Warmth, light toggle and Dark Mode switch."> |
+| <img src="images/touch/swipe-zones.svg" width="300" height="329" alt="Reading page swipe zones diagram."> | <img src="images/touch/light-panel.png" width="220" height="366" alt="The Reading light drawer pulled down over Moby-Dick on a BOOX Picco showing Brightness, Warmth, light toggle and Dark Mode switch."> |
 
 ### Two fingers
 
@@ -145,12 +153,13 @@ works on every screen.
 | Hold a button hint | The same as holding that button |
 | **Hold the top-left corner** | **Toggle reading light** — the same as in a book |
 | Swipe up / down over a list | Page the list |
-| Swipe **down from the top edge** | Reading light panel |
+| Swipe **down from the top edge** | Reading light panel (swipe **up** anywhere on it, or tap below it, to close) |
 | Swipe **in from the left edge** | Back, as the Back key does (not on Home, a slider, the keyboard or the light panel) |
 
 > The T5S3 has a **Down** key but no **Up** key, so paging a list *backward* has no
-> physical button there. Swiping down over the list is how you do it, and it works on the
-> X4 Pro too, which does have both keys.
+> physical button there. Swiping down over the list is how you do it, and it works on every
+> touch board, including the **X4 Pro**, **BOOX Picco**, **Murphy M3** and **EEGO A4**,
+> which all have both **Up** and **Down** keys.
 
 ---
 

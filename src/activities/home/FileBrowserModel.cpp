@@ -94,7 +94,7 @@ void FileBrowserModel::load() {
   resort();
 }
 
-size_t FileBrowserModel::readDirectory(const size_t keep, const uint32_t heapFloor) {
+size_t FileBrowserModel::readDirectory(const size_t keep, const uint32_t heapFloor, const size_t stopAt) {
   auto root = Storage.open(basepath.c_str());
   if (!root || !root.isDirectory()) {
     if (root) root.close();
@@ -112,10 +112,10 @@ size_t FileBrowserModel::readDirectory(const size_t keep, const uint32_t heapFlo
   size_t accepted = 0;
 
   char name[500];
-  for (auto file = root.openNextFile(); file; file = root.openNextFile()) {
+  for (auto file = root.openNextFile(); file && accepted < stopAt; file = root.openNextFile()) {
     file.getName(name, sizeof(name));
     const bool isDir = file.isDirectory();
-    if (!acceptEntry(name, isDir)) {
+    if (!acceptEntry(name, isDir, file)) {
       file.close();
       continue;
     }
@@ -167,7 +167,7 @@ void FileBrowserModel::releaseRamListing() {
   fileDateTimes.shrink_to_fit();
 }
 
-bool FileBrowserModel::acceptForBooks(const char* name, const bool isDir) {
+bool FileBrowserModel::acceptForBooks(const char* name, const bool isDir, HalFile& /*entry*/) {
   if (!isListableName(name)) return false;
   if (isDir) return true;  // every folder is worth descending into
   return isReadableBook(std::string_view{name});
@@ -281,47 +281,49 @@ int FileBrowserModel::countBooksBelow(const std::string& dirPath) {
   }
 }
 
-bool FileBrowserModel::acceptForAllFiles(const char* name, const bool /*isDir*/) { return isListableName(name); }
+bool FileBrowserModel::acceptForAllFiles(const char* name, const bool /*isDir*/, HalFile& /*entry*/) {
+  return isListableName(name);
+}
 
-bool FileBrowserModel::acceptForFirmware(const char* name, const bool isDir) {
+bool FileBrowserModel::acceptForFirmware(const char* name, const bool isDir, HalFile& /*entry*/) {
   if (!isListableName(name)) return false;
   if (isDir) return true;
   return FsHelpers::checkFileExtension(std::string_view{name}, ".bin");
 }
 
-bool FileBrowserModel::acceptForFolders(const char* name, const bool isDir) {
+bool FileBrowserModel::acceptForFolders(const char* name, const bool isDir, HalFile& /*entry*/) {
   // Only somewhere a file can be put. Listing the files too would be scenery to scroll past.
   return isListableName(name) && isDir;
 }
 
-bool FileBrowserModel::acceptEntry(const char* name, const bool isDir) const {
+bool FileBrowserModel::acceptEntry(const char* name, const bool isDir, HalFile& entry) const {
   switch (mode) {
     case Mode::PickFirmware:
-      return acceptForFirmware(name, isDir);
+      return acceptForFirmware(name, isDir, entry);
     case Mode::PickFolder:
-      return acceptForFolders(name, isDir);
+      return acceptForFolders(name, isDir, entry);
     case Mode::AllFiles:
-      return acceptForAllFiles(name, isDir);
+      return acceptForAllFiles(name, isDir, entry);
     case Mode::Books:
     case Mode::Recents:
       break;
   }
-  return acceptForBooks(name, isDir);
+  return acceptForBooks(name, isDir, entry);
 }
 
-FileIndex::AcceptFn FileBrowserModel::indexFilter() const {
+FileBrowserModel::IndexFilter FileBrowserModel::indexFilter() const {
   switch (mode) {
     case Mode::PickFirmware:
-      return &acceptForFirmware;
+      return {&acceptForFirmware, 2};
     case Mode::PickFolder:
-      return &acceptForFolders;
+      return {&acceptForFolders, 3};
     case Mode::AllFiles:
-      return &acceptForAllFiles;
+      return {&acceptForAllFiles, 1};
     case Mode::Books:
     case Mode::Recents:
       break;
   }
-  return &acceptForBooks;
+  return {&acceptForBooks, 0};
 }
 
 // The SD index for a folder of INDEX_THRESHOLD entries or more. False when it could not be had,
@@ -333,7 +335,8 @@ bool FileBrowserModel::openIndex() {
     return false;
   }
   const FileIndex::SortMode indexSortMode = static_cast<FileIndex::SortMode>(sortMode);
-  if (!fileIndex->open(basepath.c_str(), indexSortMode, indexFilter())) {
+  const IndexFilter filter = indexFilter();
+  if (!fileIndex->open(basepath.c_str(), indexSortMode, filter.accept, filter.id)) {
     LOG_ERR("FBR", "FileIndex build failed for %s, falling back to in-RAM sort", basepath.c_str());
     fileIndex = nullptr;
     return false;
@@ -536,7 +539,7 @@ void FileBrowserModel::searchEverywhere(const std::string& query) {
     if (child.empty() || child.back() != '/') child += '/';
     child += name;
     if (isDir) {
-      if (!acceptEntry(name, true) || static_cast<int>(levels.size()) > MAX_DEPTH) continue;
+      if (!acceptEntry(name, true, entry) || static_cast<int>(levels.size()) > MAX_DEPTH) continue;
       auto sub = Storage.open(child.c_str());
       if (!sub || !sub.isDirectory()) {
         if (sub) sub.close();
@@ -546,7 +549,7 @@ void FileBrowserModel::searchEverywhere(const std::string& query) {
       levels.push_back(Level{std::move(sub), std::move(child)});
       continue;
     }
-    if (!acceptEntry(name, false)) continue;
+    if (!acceptEntry(name, false, entry)) continue;
     std::string folded = name;
     utf8SearchFold(folded);
     if (folded.find(needle) == std::string::npos) continue;

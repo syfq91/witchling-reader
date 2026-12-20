@@ -783,6 +783,10 @@ void BaseTheme::drawButtonMenu(GfxRenderer& renderer, Rect rect, int buttonCount
   }
 }
 
+void BaseTheme::overlayOnDisplayedFrame(const GfxRenderer& renderer, const char* what) {
+  if (!renderer.restoreDisplayedFrame()) LOG_DBG("GUI", "%s over a frame the display does not know", what);
+}
+
 void BaseTheme::shipPopup(const GfxRenderer& renderer, const PopupShip ship) {
   if (ship == PopupShip::Caller) return;  // drawn only; the caller's displayBuffer() ships it
   if (ship == PopupShip::Async) {
@@ -797,7 +801,7 @@ Rect BaseTheme::drawPopup(const GfxRenderer& renderer, const char* message, cons
   SerialTestApi::notePopup(message);  // for CMD:STATE and EVT:POPUP; LyraTheme::drawPopup does the same
   // Re-seed the write buffer from the frame on screen so the box overlays current content, not the
   // stale two-refreshes-ago frame left by the last buffer swap. Compose-then-popup callers skip this.
-  if (overlayDisplayedFrame) renderer.syncWriteBufferFromDisplayed();
+  if (overlayDisplayedFrame) overlayOnDisplayedFrame(renderer, "Popup");
   constexpr int margin = 15;
   constexpr int y = 60;
   int textWidth = 0;
@@ -832,6 +836,7 @@ std::vector<std::string> BaseTheme::popupLines(const GfxRenderer& renderer, cons
   }
   return lines;
 }
+
 
 void BaseTheme::fillPopupProgress(const GfxRenderer& renderer, const Rect& layout, const int progress) const {
   constexpr int barHeight = 4;

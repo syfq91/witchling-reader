@@ -278,6 +278,15 @@ bool HalStorage::mkdir(const char* path, const bool pFlag) {
 
 bool HalStorage::exists(const char* path) { HAL_STORAGE_WRAPPED_CALL(exists, path); }
 
+bool HalStorage::savedFileExists(const char* path) {
+  StorageLock lock;
+  if (SDCard.exists(path)) return true;
+  if (!SDCard.recoverWrittenFile(path) || !SDCard.exists(path)) return false;
+  noteContentChange(path);
+  LOG_INF("SD", "Restored %s from the copy its interrupted save left", path);
+  return true;
+}
+
 // SdFat removes a file by opening it for writing, and refuses that for a file with the FAT
 // read-only flag: one set on a PC (Windows' Read-only box, a file locked on a Mac, a read-only file
 // copied from Linux) opens, reads and moves as usual but can never be deleted here (#750). Every

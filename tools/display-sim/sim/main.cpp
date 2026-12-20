@@ -2,8 +2,8 @@
 // build: the hand-written cases (L1-L4 of docs/future_work/display-buffer-refactor.md, and controls), the A3a
 // acceptance rows, and seeded random walks with a shrunk sequence per distinct failure.
 //
-// usage: sim [--board SUBSTR] [--app pre-A0|A0+A1|A2|A3a|target] [--walks N] [--len L] [--seed S] [--no-cases]
-//            [--trace CASE] [--replay Op[:arg],Op,...]
+// usage: sim [--board SUBSTR] [--app pre-A0|A0+A1|A2|A3a|A7|A3|target] [--walks N] [--len L] [--seed S] [--no-cases]
+//            [--power-down] [--trace CASE] [--replay Op[:arg],Op,...]
 // Output: one line per result, "CASE|A3A|WALK|SHRUNK|BOARD ...", made to be grepped and tabulated (run_all.py).
 #include <cstdlib>
 #include <cstring>
@@ -111,6 +111,19 @@ std::vector<NamedSeq> handCases() {
       {"ctl-onepass",
        "one-pass pages, or the gray frame, where the board has them",
        {{K::OnePassPage, 1}, {K::OnePassPage, 2}, {K::GrayFramePage, 3}, {K::GrayFramePage, 4}, {K::PageFast, 5}}},
+      // #1115: Sunlight Fading Fix, a power-down after every refresh.
+      {"fade-menu",
+       "power-down after every refresh: a menu's moves",
+       {{K::PowerDownOn, 0}, {K::PageFast, 1}, {K::PageFast, 2}, {K::Overlay, 3}, {K::PageFastAsync, 4}}},
+      {"fade-lend",
+       "... a lend with pushes, a gray pass, 2 turns",
+       {{K::PowerDownOn, 0},
+        {K::PageFast, 1},
+        {K::LendScreen, 1},
+        {K::PageFast, 2},
+        {K::GrayPass, 0},
+        {K::PageFast, 3},
+        {K::PageFast, 4}}},
   };
 }
 
@@ -127,6 +140,11 @@ std::string firstText(const Outcome& o) {
 //       a       the armBuildPageGray lend as this app variant writes it, the deferred gray pass, a one-pass turn
 //       b       a page turn bound for one-pass whose prewarm lends, as this variant lends it (before A3a a page bound
 //               for one-pass took its glyph scratch from the heap instead; the row is then a glyph-starved page)
+//       lend    a reader lend that draws nothing (a star parse, an image-lane decode), then a one-pass turn (A3)
+//       bb      Background-B's quiet borrow, then a one-pass turn (A3)
+//       img     row b with the page's picture warm before the prewarm (A3)
+//       bbt     Background-B's borrow with a build-through that finished before a page was turned, then a one-pass
+//               turn (A3)
 // For pre-A0 the "a" row is the bare lend, for A0+A1 the #1077 sequence, for A2 the keep-lend that ends Unknown.
 struct A3aResult {
   bool applicable = false, tracked = false, accepted = false;
@@ -145,15 +163,24 @@ A3aResult a3a(const BoardFactory& make, App app, char row, bool trace) {
   s.draw(s.page(1));
   s.displayBuffer(Mode::Half);
   Bytes popupFrame;
-  if (row == 'b') {
-    // A reader page shown the composed way, then the next turn's prewarm lend.
+  if (row == 'b' || row == 'c' || row == 'd' || row == 'e' || row == 'f') {
+    // A reader page shown the composed way, then the lend the row is about.
     s.clear();
     if (!s.onePassPage(s.page(2), Mode::Fast)) {
       s.draw(s.page(2));
       s.displayBuffer(Mode::Fast);
     }
     ++s.step;
-    r.prewarmLend();
+    if (row == 'c') {
+      r.readerLend(2);  // even: no pre-render waits
+    } else if (row == 'd') {
+      r.backgroundBorrow(1);  // 1 % 3 != 0: quiet
+    } else if (row == 'f') {
+      r.backgroundBorrow(0);  // 0 % 3 == 0: a build-through, (0 / 3) % 3 == 0: no page turned while it runs
+    } else {
+      if (row == 'e') r.imageWarmLend();
+      r.prewarmLend();
+    }
   } else {
     // The indexing popup over the page, then the build page: both dual-buffered FASTs (the resident build).
     s.syncWriteFromDisplayed("popup base");
@@ -217,7 +244,7 @@ int main(int argc, char** argv) {
   std::string onlyBoard, onlyApp, traceCase, replay;
   int walks = 200, length = 14;
   unsigned seed = 1067;
-  bool cases = true;
+  bool cases = true, powerDown = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&] { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -233,6 +260,8 @@ int main(int argc, char** argv) {
       seed = unsigned(std::atoi(next().c_str()));
     else if (a == "--no-cases")
       cases = false;
+    else if (a == "--power-down")
+      powerDown = true;
     else if (a == "--trace")
       traceCase = next();
     else if (a == "--replay")
@@ -264,7 +293,7 @@ int main(int argc, char** argv) {
           board->needsHalfRefreshSettle, board->hasRun, buffers, s.grayOverlaySupported(), s.d.composesOnePassText(),
           s.d.supportsGrayFrame(), s.d.fastRefreshNeedsHostFrame());
       for (int k = 0; k < int(OpKind::Count); ++k)
-        if (probe.supported(OpKind(k))) kinds.push_back(OpKind(k));
+        if (OpKind(k) != K::PowerDownOn && probe.supported(OpKind(k))) kinds.push_back(OpKind(k));
     }
     ++ran;
     for (App app : apps) {
@@ -311,8 +340,13 @@ int main(int argc, char** argv) {
               o.stats.planeWrites);
         }
 #if SIM_DUAL
-        for (char row : {'r', 'a', 'b'}) {
-          const std::string rid = row == 'r' ? "a-ref" : std::string(1, row);
+        for (char row : {'r', 'a', 'b', 'c', 'd', 'e', 'f'}) {
+          const std::string rid = row == 'r'   ? "a-ref"
+                                  : row == 'c' ? "lend"
+                                  : row == 'd' ? "bb"
+                                  : row == 'e' ? "img"
+                                  : row == 'f' ? "bbt"
+                                               : std::string(1, row);
           const A3aResult res = a3a(make, app, row, traceCase == "a3a-" + rid);
           if (!res.applicable) {
             std::printf("A3A %s | %s | %s | n/a (the driver does not compose one-pass text)\n", id.c_str(), an.c_str(),
@@ -336,6 +370,7 @@ int main(int argc, char** argv) {
         for (int w = 0; w < walks; ++w) {
           std::mt19937 rng(seed * 7919u + unsigned(w));
           Seq seq;
+          if (powerDown) seq.push_back({K::PowerDownOn, 0});
           for (int i = 0; i < length; ++i) seq.push_back({kinds[rng() % kinds.size()], uint8_t(rng() % 251)});
           const Outcome o = runSeq(make, app, seq);
           if (!o.failed) continue;

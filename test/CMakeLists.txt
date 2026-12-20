@@ -217,11 +217,13 @@ add_subdirectory(url_utils)
 add_subdirectory(http_range)
 add_subdirectory(range_download)
 add_subdirectory(release_json_parser)
+add_subdirectory(streaming_json_parser)
 add_subdirectory(sax_parser)
 add_subdirectory(opds_parser)
 add_subdirectory(obfuscation)
 add_subdirectory(tls_policy)
 add_subdirectory(clock_authority)
+add_subdirectory(decimal_format)
 add_subdirectory(opds_format_label)
 
 add_subdirectory(epub_benchmark)
@@ -230,6 +232,7 @@ add_subdirectory(css_gaps)
 add_subdirectory(epub_css)
 add_subdirectory(epub_opf)
 add_subdirectory(boot_diag_ring)
+add_subdirectory(boot_phase_order)
 add_subdirectory(image_dimensions_guard)
 add_subdirectory(word_size_layout)
 add_subdirectory(text_block_range)
@@ -238,6 +241,7 @@ add_subdirectory(cjk_line_break)
 add_subdirectory(cjk_layout)
 add_subdirectory(typography)
 add_subdirectory(zip_entry_reader)
+# book_protection, lcp_loan, koreader_document_id pruned in witchling-reader
 # After zip_entry_reader: reuses its inflate_reader_host target.
 add_subdirectory(png_decoder)
 # After zip_entry_reader: reuses its inflate_reader_host target.
@@ -320,8 +324,8 @@ add_subdirectory(glyph_provider)
 add_subdirectory(fallback_face_provider)  # after font_group_stream: links its uzlib_font_ring
 add_subdirectory(cjk_ui_pack)  # likewise
 add_subdirectory(keyboard_labels)
-# light_drawer_layout is frontlight controls (pruned on X4)
-# add_subdirectory(light_drawer_layout)
+# light_drawer_layout, reader_bars_layout, reader_layout_controls pruned in witchling-reader
+add_subdirectory(layout_preview_pages)
 add_subdirectory(ui_face_scripts)
 add_subdirectory(ui_shaped_text)  # after font_group_stream: links its uzlib_font_ring
 add_subdirectory(ui_font_compression)  # likewise
@@ -339,6 +343,7 @@ add_subdirectory(ttf_font)
 add_subdirectory(dictionary)
 add_subdirectory(recent_books)
 add_subdirectory(folder_count_memo)
+# folder_search and file_index pruned in witchling-reader
 add_subdirectory(folder_walk)
 add_subdirectory(bitmap_rows)
 add_subdirectory(sleep_image_placement)

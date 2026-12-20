@@ -14,6 +14,7 @@
 #include <Epub/FootnoteEntry.h>
 #include <Epub/LineSpacing.h>
 #include <Epub/Section.h>
+#include <ScratchLend.h>
 
 #include <array>
 #include <atomic>
@@ -33,8 +34,10 @@
 #include "ImageMemoryLadder.h"
 #include "InputFirst.h"
 #include "LaneBeforeBuild.h"
+#include "LayoutPreview.h"
 #include "LookAheadPause.h"
 #include "OpenBookkeeping.h"
+#include "ReaderLayoutValues.h"
 #include "ReaderUtils.h"
 #include "activities/Activity.h"
 
@@ -181,7 +184,8 @@ class EpubReaderActivity final : public Activity {
   // forced to HALF_REFRESH instead of the normal FAST cadence, establishing a clean baseline for the
   // popup -> content transition. Consumed by whichever path shows the first real page:
   // displayBuildPage() for a multi-slice build, or renderContents() directly when the build finishes
-  // in a single slice (e.g. a one-page cover) and never goes through displayBuildPage at all.
+  // in a single slice (e.g. a one-page cover) and never goes through displayBuildPage at all. Also the page after the
+  // live bars closed on a changed layout (dismissLiveBars).
   bool forceHalfRefreshAfterPopup_ = false;
 
   // When true, large images on the current page are decoded instead of shown as placeholders.
@@ -454,6 +458,10 @@ class EpubReaderActivity final : public Activity {
     int marginLeft = 0;
     int contentTop = 0;
     BuildPageGray::Gray gray = BuildPageGray::Gray::None;
+    // framesShipped() right after its push. While unchanged, the panel and the framebuffer still hold the page: a gray
+    // pass or a popup ships a frame, a draw happens only in a pass that pushes, and the build's slices run under the
+    // render lock in the lent block.
+    uint32_t frame = 0;
   };
   BuildPageOnScreen buildPageOnScreen_;
   // The page a build-through sent out in black and white, its gray owed once the buffer is back
@@ -482,9 +490,6 @@ class EpubReaderActivity final : public Activity {
   };
   IndexingPopupOnScreen indexingPopupOnScreen_;
   bool indexingPopupStillShown() const;
-  // keepBuildPageOnScreen() or serviceBuildThroughGray() owes the page's AA pass on a panel that otherwise draws AA
-  // inline: the pass asks for the next page's pre-render once it is done, as it does on the deferred-AA panels.
-  bool preRenderAfterAa_ = false;
   bool keepBuildPageOnScreen();
   // The deferred gray pass of the page the build drew (`shown`, loaded as `page`), its glyphs warmed first.
   void armBuildPageGray(const BuildPageOnScreen& shown, std::unique_ptr<Page> page);
@@ -696,8 +701,10 @@ class EpubReaderActivity final : public Activity {
   std::optional<BookCache::Keep> clearCacheOnExit_;
 
   // --- render() pass dispatch (see RenderPass) ---
-  // Opportunistically restore the secondary display buffer if a prior OOM degraded it.
-  void recoverSecondaryBufferIfNeeded();
+  // Opportunistically restore the secondary display buffer if a prior OOM degraded it. A build's borrowed buffer goes
+  // back with `holds`: WriteBufferHolds::DisplayedFrame where the caller knows its last push is still the frame on the
+  // glass and nothing drew since (keepBuildPageOnScreen), so the display tracks that frame again.
+  void recoverSecondaryBufferIfNeeded(HalDisplay::WriteBufferHolds holds = HalDisplay::WriteBufferHolds::Unknown);
   // At most BG_BUILD_THROUGH_PAGES pages follow the one on screen in its chapter (the last four),
   // on a panel that can show pages while Background-B holds the secondary buffer (BuildThroughGate).
   bool nearChapterEndForBuildThrough() const;
@@ -839,6 +846,9 @@ class EpubReaderActivity final : public Activity {
   bool stepImageLaneDuringBuild();
   // Background-C's arena where its build holds the buffer, or nullptr: a decode beside it works above its cursor.
   BuildArena* arenaOfBuildHoldingBuffer() const;
+  // What a lend that draws nothing keeps (a star parse, a decode into the image caches, a note's capture, B's quiet
+  // borrow): the page on the glass, unless the framebuffer holds a page staged for the next turn, which has to stay.
+  ScratchLend::Keeps quietLendKeeps() const;
   // A decode would be cut short or hold up a press: a gesture is in flight, or a page has only just moved.
   bool imageLaneMustWait() const;
   // Whether a decode here also writes the page's grey caches.
@@ -978,7 +988,8 @@ class EpubReaderActivity final : public Activity {
   // If the frame buffer currently holds a pre-rendered next page, redraw the current page
   // into it (no status bar, no flush). Restores the invariant other activities — notably
   // SleepActivity's OVERLAY mode — rely on when transitioning out of the reader.
-  void restoreCurrentPageToBufferIfPreRendered();
+  // True when a pre-render was staged in the write buffer and the page on the panel is drawn there again.
+  bool restoreCurrentPageToBufferIfPreRendered();
   void renderStatusBar() const;
   // The book percentage and the chapter title the status bar shows; section must be loaded.
   float statusBarBookPercent() const;
@@ -1035,6 +1046,9 @@ class EpubReaderActivity final : public Activity {
   // The page save render() posted and loop() has not written yet, written now unless the book is finished: for
   // onExit() and a restart to the reader when they do not save the live position.
   void writeOwedPageSave();
+  // The place in the text of a chapter that is being laid out anew, saved for a book left before that is done. False,
+  // with nothing written, where the chapter is laid out or no text is known.
+  bool savePlaceInText();
   // What a restart to the reader must save first, since it skips onExit: the position, when it is authoritative (else
   // a page save still owed), and the link back stack.
   void saveStateForRestart();
@@ -1074,7 +1088,8 @@ class EpubReaderActivity final : public Activity {
 
   // Open word selection over the current page, or the dictionary picker when no
   // dictionary is configured. Both suspend background work for their duration.
-  void openDictionary();
+  // From a long press, (touchX, touchY) is the point in the reader's frame: the word under it is looked up at once.
+  void openDictionary(int touchX = -1, int touchY = -1);
 
   // Quiesce background work and hold it quiesced until resumeBackgroundWork(),
   // so a lookup does not compete with the look-ahead for a heap that is already
@@ -1154,11 +1169,97 @@ class EpubReaderActivity final : public Activity {
   // Where the reader is, onto the link Back stack, as a followed link saves it. False with no section to save.
   bool pushLinkOrigin();
 
+  // Upstream sync helpers/members (reader bars are pruned in this fork).
+  bool backgroundDrewWhileLent_ = false;
+  bool overlayLeftOnPanel_ = false;
+  bool liveOverlayPageOwed_ = false;
+  bool liveLayoutChanged_ = false;
+  bool settingsSaveOwed_ = false;
+  bool liveLayoutOwed_ = false;
+  bool liveOverlayStale_ = false;
+  bool liveBarsOpen() const { return false; }
+  bool liveOverlayOpen() const { return false; }
+  void oweBuildPageAfterOverlay() {}
+  ReaderLayoutValues effectiveLayoutValues() const { return {}; }
+  void saveSettingsOncePageIsUp() {}
+  void saveOwedSettings() {}
+  bool redrawVisibleFrame();
+
   // The book*Override members from `overrides`, the reverse of bookOverrides().
   void setBookOverrides(const BookReaderOverrides& overrides);
   // After a change of the book's own settings or the global ones: opens the book again where its Publisher Fonts now
-  // apply and were never examined (true), else lays it out again from the page on screen.
-  bool relayoutWithChangedSettings();
+  // apply and were never examined (true), else lays it out again from the page on screen. `layoutTabBefore`: only
+  // the Layout tab's values have changed, from these, and the page on screen shows it first (previewLayoutChange).
+  bool relayoutWithChangedSettings(const ReaderLayoutValues* layoutTabBefore = nullptr);
+
+  // --- The page on screen laid out alone, for a change on the Layout tab (LayoutPreview,
+  // docs/design/layout-preview.md) Made once the tab is open, gone with the page it is for. Under RenderLock, all of
+  // these too.
+  std::unique_ptr<LayoutPreview> layoutPreview_;
+  // Makes one for the page on screen where there is none. `sectionValues`: what the chapter is laid out with. False
+  // while its layout is not complete.
+  bool beginPreview(const ReaderLayoutValues& sectionValues);
+  // Looks for that page's place in the chapter's text for about `budgetMs` (0: until it is settled). True once it is
+  // known.
+  bool lookForPreviewPlace(uint32_t budgetMs);
+  // The same in the live bars' idle time, where nothing is drawn or refreshed meanwhile. Takes the lock itself.
+  void stepPreviewPlace();
+  // A change on the Layout tab can show on the page alone. True as well while its place is still being looked for.
+  bool previewTakesChanges() const;
+  // The Layout tab's values have changed from `before`, and the book is read with the new ones now: has the next pass
+  // lay the page out alone. False where it cannot: the chapter is laid out anew then.
+  bool previewLayoutChange(const ReaderLayoutValues& before);
+  // The reader is where the preview's page is: on its page of the section, or on the way to its text.
+  bool atPreviewedPlace() const;
+  // The page on screen is the preview's, not one of the section's.
+  bool previewShown() const;
+  // The section's pages are of the layout before the change, until the chapter is laid out anew.
+  bool sectionStale() const;
+  // render(): drops a preview the reader has left, or that no longer lays out as the book is read, and lays the page
+  // out where a change wants it.
+  void settlePreview();
+  void layOutPreviewPage();
+  Section::BuildParams previewBuildParams() const;
+  // layOutPreviewPage() laid the page out that the pass it runs in draws. Render task.
+  bool previewIsNew_ = false;
+  // Without its page the section is all there is: one of another layout is laid out anew, as before.
+  void dropPreview();
+  // The next section is the preview's chapter laid out anew, and its place there the target.
+  void aimAtPreviewedPlace();
+  // In idle time, the page on the glass: the chapter is laid out anew, under the bars as well, so that the next page is
+  // there when they close; the next change gives it up (previewLayoutChange). True when that has begun.
+  bool startRelayoutBehindPreview();
+  // What is over the page leaves room for it (hasPendingBackgroundWork asks too).
+  bool relayoutMayStart() const;
+  // The section, laid out whole, is what the next such change goes back to, and going back to it: the layout under way
+  // given up, the section before it from the card. False where that one is not to be had; the section is gone then.
+  void noteWholeSection();
+  bool goBackToWholeSection();
+  // A turn from the page laid out alone to the next one, laid out alone too, from its first word; or back to the one
+  // before it, as it was. False where that cannot be done (a page that starts with a picture, the first of them), with
+  // nothing changed. Under RenderLock.
+  bool turnOnAlone();
+  bool turnBackAlone();
+  // The page on screen is to be the one at `next`, its number `step` from this one's until the new layout gives it one.
+  void showAlone(const PagePreview& next, int step);
+  // A turn forward goes to the section's next page, which is worth drawing ahead.
+  bool turnsToNextPage() const;
+  // The page of the section, or of its running build, an offset of the chapter's visible text falls on.
+  std::optional<int> sectionPageAt(uint32_t offset) const;
+  // The page of the new layout that the preview's stands for (LayoutPreviewPages::pageAfter, less one), once the build
+  // has come past it; and the reader put there.
+  std::optional<int> previewedPageInSection() const;
+  void landOnPreviewedPage(int page);
+  // navTarget resolved in the section, complete now: the page it names, or the one the preview stands for.
+  void resolveTargetInSection();
+  // A turn from the preview's page: to the text after it or before it, which lies on no page of the section it can be
+  // counted from. nullopt: turned as any page.
+  std::optional<bool> turnFromPreview(bool isForwardTurn);
+  // The pages the status bar counts for the spine item on screen: an estimate while it is being laid out.
+  int shownPageCount() const;
+  // The page on screen, from wherever it is: the preview, the running build (its text in `arena`, where given), the
+  // section's file. Null without one.
+  std::unique_ptr<Page> loadShownPage(BuildArena* arena = nullptr) const;
 
   void openQuickOverrides();
   bool getEffectiveEmbeddedStyle() const;
@@ -1199,8 +1300,8 @@ class EpubReaderActivity final : public Activity {
   VerticalText getEffectiveVerticalText() const;
   LineSpacing getEffectiveLineSpacing() const;
   // The line spacing `epub` is laid out with at `step` (CrossPointSettings::LINE_COMPRESSION) in body font `fontId` at
-  // `pointSize`: Chinese, Japanese and Korean books by an em pitch, others by a factor on the font's line height. The
-  // reader and the sleep screen's page both take it from here, so both build under one section key.
+  // the stored size `pointSize`: Chinese, Japanese and Korean books by an em pitch, others by a factor on the font's
+  // line height. The reader and the sleep screen's page both take it from here, so both build under one section key.
   static LineSpacing lineSpacingForBook(uint8_t step, const Epub& epub, int fontId, uint8_t pointSize,
                                         const GfxRenderer& renderer);
   // Re-point navTarget at the page currently displayed. Must be called after every move of

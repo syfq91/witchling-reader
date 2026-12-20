@@ -444,6 +444,10 @@ inline bool boardHas(const SettingRequires capability) {
       return false;
     case SettingRequires::SunlightFadingPanel:
       return HalCapabilities::panelFadesInSunlight();
+    case SettingRequires::BleRadio:
+      return false;
+    case SettingRequires::AsyncRefreshPanel:
+      return false;
   }
   return true;
 }
@@ -472,6 +476,10 @@ inline bool boardKeeps(const SettingRequires capability) {
     case SettingRequires::SunlightFadingPanel:
     case SettingRequires::SlideSwitch:
       return boardHas(capability);
+    case SettingRequires::AsyncRefreshPanel:
+      // Kept everywhere: the driver is only chosen when the display starts, and a stored choice costs nothing on a
+      // panel that never shows the row.
+      return true;
   }
   return true;
 }

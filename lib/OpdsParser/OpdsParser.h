@@ -6,43 +6,10 @@
 #include <string>
 #include <vector>
 
+#include "OpdsEntry.h"
 #include "OpenSearchDescription.h"
 
 /**
- * Type of OPDS entry.
- */
-enum class OpdsEntryType {
-  NAVIGATION,  // Link to another catalog
-  BOOK         // Downloadable book
-};
-
-struct OpdsAcquisitionLink {
-  std::string href;
-  std::string mimeType;
-  std::string formatKey;
-  std::string fileExtension;
-};
-
-/**
- * Represents an entry from an OPDS feed (either a navigation link or a book).
- */
-struct OpdsEntry {
-  OpdsEntryType type = OpdsEntryType::NAVIGATION;
-  std::string title;
-  std::string author;  // Only for books
-  std::string href;    // Navigation URL or epub download URL
-  std::string id;
-  std::string summary;  // Short description from <summary> or <content>, books only
-  // Empty on a BOOK the catalog offers only in formats the reader cannot open; href is then one
-  // of those downloads.
-  std::vector<OpdsAcquisitionLink> acquisitionLinks;
-  std::string imageHref;        // Cover image URL (rel="http://opds-spec.org/image"), books only
-  std::string progressionHref;  // OPDS Progression 1.0 endpoint (rel="http://opds-spec.org/progression")
-};
-
-// Legacy alias for backward compatibility
-using OpdsBook = OpdsEntry;
-
 /**
  * Parser for OPDS (Open Publication Distribution System) Atom feeds.
  * Uses the SaxParser (yxml backend) to parse OPDS catalog entries.
@@ -97,6 +64,10 @@ class OpdsParser final : public Print {
   void clear();
 
   std::function<void(OpdsEntry)> onEntryParsed;
+  // Set before the first write. Whether a loan's LCP license is a download (format "lcp"). Off (the
+  // default), it is a type the reader does not open: a build without the LCP release key, whose
+  // loans the service refuses, leaves it off (src/network/LcpClient.h).
+  bool offerLoans = false;
 
  private:
   static void startElement(void* userData, const char* name, const char** atts);

@@ -27,6 +27,9 @@ The shaping itself is the reference page `docs/text-shaping.md`.
 it, the one `NorFlash` interface they go through, and its backends, the `spiffs` partition and an image in PSRAM kept as
 a file on the card for a board without that partition.
 
+`software-clock.md` is the record of the clock of a board without a clock chip, the X4: why it ran minutes a day fast
+asleep, how it goes on over sleeps and restarts now, and the measurements behind it.
+
 `c3-core-rebuild.md` is the record of the ESP32-C3 envs' Arduino core rebuild (`[firmware_tuned]`): the
 options it compiles out and why, what it measured on the X3 (flash and heap), what it leaves out, and how to work
 with it (the per-chip cache, regenerating the IRAM budget's linker script, the traps).
@@ -40,6 +43,10 @@ options and decisions behind #808-#823. `docs/background-rendering.md` describes
 `reader-bars.md` is the record of the reader bars (#747-#764): why they exist, their tabs and the Layout sheet, where
 the sheet does not fit (the Murphy held sideways), the book laid out live under the bars with the C3s' deferred font
 change and its heap figures, and the profiling that cut the wait for a layout change.
+
+`layout-preview.md` is the record of how a change on the Layout tab shows: the page on screen laid out alone from its
+place in the chapter's XHTML, the bars folded to the row pressed, the chapter laid out anew behind it, which of
+its pages the one on screen then stands for, and where a page laid out alone differs from the chapter's own.
 
 `stylesheet-scope.md` is the record of per-chapter stylesheet scope (#835, #843): the sheet table's order ranges and
 import edges, the head scan, when every sheet still applies, what the scan does not see, and what stays book-wide.
@@ -85,3 +92,12 @@ history, one-time migration from `reading-stats.json`, and streamed JSON export.
 (`src/network/WebAssets.h`, `scripts/build_html.py`, `src/network/html/WebSetupPage.html`): the hash-pinned
 `web-<hash>.bin` bundle, `DIGEST` vs. `PAGES_ID` and `WEB_API_VERSION`, automatic download or card/upload installation
 from `/setup`, and gzipped serving from `/.crosspoint/web/`.
+
+[x4-ram-ping-pong.md](x4-ram-ping-pong.md) is the record of the X4's SSD1677 keeping its own previous frame with RAM
+ping-pong on (`FastBaseline::OldPlaneKept`): the camera test that showed the controller swaps its planes after every
+fast refresh, how the SDK leaves RED to the controller and when it still loads it, why `fastRefreshNeedsHostFrame()`
+answers false on such an X4 so the reader takes the X3's paths, what that buys in memory and refresh time, what still
+needs the second framebuffer, and the risks and runs left open.
+
+`lcp-loans.md` is the record of library loans (Readium LCP) through the Free-Ink LCP service: the flow from a catalog's
+license link to an opened book, the reader's keys, what the service sees, what it costs and what it does not do.

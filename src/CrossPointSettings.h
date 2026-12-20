@@ -693,9 +693,7 @@ class CrossPointSettings {
     uint16_t requiredMs;
     uint16_t heldBeforeAppMs;  // what the press had lasted when the app started
   };
-  static constexpr WakeHold wakeHoldFor(const uint16_t preAppMs) {
-    return preAppMs > 0 ? WakeHold{getPowerButtonDuration(), preAppMs} : WakeHold{getPowerWakeHoldDuration(), 0};
-  }
+  static constexpr WakeHold wakeHoldFor(const uint16_t preAppMs) { return {getPowerButtonDuration(), preAppMs}; }
   int getReaderFontId() const;
   // Pure built-in lookup (family + ladder rung -> font ID), independent of SD-card font selection.
   // Takes a FONT_SIZE rather than a uint8_t so a stored point size cannot be passed by mistake;

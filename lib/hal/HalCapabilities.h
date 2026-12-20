@@ -138,6 +138,19 @@ inline bool frontStripIsVirtual() { return false; }
 // True when the SD card is reached over SPI (always true on X4).
 inline bool sdUsesSpi() { return true; }
 
+// Whether the panel can start while the card mounts (HalDisplay::startBesideCard()): the card has its own SDMMC bus,
+// and the boards that have one (X4 Pro, X4 Classic, Murphy, Picco) have two cores. Not the EEGO A4, although its two
+// SPI buses are separate too: its GPIO6 powers the panel on some units and the card on others, and the card's mount is
+// what finds out which (SDCardManager::begin()).
+// By the build's own board, so the code is gone where the answer is no.
+constexpr bool panelStartsBesideCard(const BoardConfig::BoardProfile& p = BoardConfig::DEFAULT_DEVICE) {
+  return p.sdmmc.busWidth != 0;
+}
+static_assert(!panelStartsBesideCard(BoardConfig::EEGO_A4) && !panelStartsBesideCard(BoardConfig::LILYGO_T5S3) &&
+                  !panelStartsBesideCard(BoardConfig::STICKY) && !panelStartsBesideCard(BoardConfig::XTEINK_X4) &&
+                  !panelStartsBesideCard(BoardConfig::XTEINK_X3),
+              "these boards share a bus or a power switch between panel and card");
+
 // The MCU pin the ROM samples at reset to choose boot vs. download mode. Holding
 // it LOW while the chip comes out of reset enters ROM download mode, so firmware
 // never runs and no boot-time key combo on that pin can ever be observed.
@@ -161,6 +174,10 @@ inline bool halfRefreshFlashesBlack() { return false; }
 inline bool panelIdlesThroughControllerSleep() { return false; }
 inline bool powersPanelOffWhenIdle() { return false; }
 inline unsigned long panelIdlePowerOffAfterMs() { return 120000; }
+inline bool halfRefreshIsGentle() { return false; }
+inline bool panelRestsPoweredOff() { return false; }
+inline bool hasFourDirectionKeys() { return false; }
+inline const char* boardDisplayName() { return "Xteink X4"; }
 
 struct ImageGray4Levels {
   uint8_t thresholds[3];

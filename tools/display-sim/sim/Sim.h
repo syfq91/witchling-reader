@@ -24,6 +24,7 @@
 #define private public
 #define protected public
 #include "FreeInkDisplay.h"
+#include "KeptBuffers.h"  // the SDK simulator's: what rebuildDriver() frees
 #include "src/driver/PanelDriver.h"
 #undef private
 #undef protected
@@ -45,11 +46,16 @@ inline freeink::FreeInkDisplay::RefreshMode toSdk(Mode m) {
 
 // Which app the call sequences are taken from: the steps of docs/future_work/display-buffer-refactor.md.
 enum class App {
-  PreA0,   // master before #1077 (e27b64576): bare lends at armBuildPageGray and Book Search
-  A0A1,    // #1077 + #1078: the guarded preamble (seed RED, sync the write buffer) at those two lends
-  A2,      // #1083 (dd6c16bdd): ScratchLend. The two lends keep the page (lendScratch(DisplayedFrame)) and end Unknown;
-           // the prewarm lends FrameBeingDrawn (lendScratch(WriteBuffer)) after the clear
-  A3a,     // perf/reader-keep-lend: the two lends end DisplayedFrame; the prewarm keeps the page and clears after
+  PreA0,  // master before #1077 (e27b64576): bare lends at armBuildPageGray and Book Search
+  A0A1,   // #1077 + #1078: the guarded preamble (seed RED, sync the write buffer) at those two lends
+  A2,     // #1083 (dd6c16bdd): ScratchLend. The two lends keep the page (lendScratch(DisplayedFrame)) and end Unknown;
+          // the prewarm lends FrameBeingDrawn (lendScratch(WriteBuffer)) after the clear
+  A3a,    // perf/reader-keep-lend: the two lends end DisplayedFrame; the prewarm keeps the page and clears after
+  A7,     // A3a's lends; overlays ask restoreDisplayedFrame() (S6) and, where it says no, draw over the write buffer as
+          // it stands (ActivityManager::ensureWriteBufferShowsPanel, BaseTheme::overlayOnDisplayedFrame)
+  A3,  // A7, and the reader's quiet lends keep the page unless a pre-render waits (EpubReaderActivity::quietLendKeeps):
+       // the star parses, the image lane, the footnote capture, the page's picture warm (now into the caches alone)
+       // and Background-B's borrow, which comes back as the frame on the glass unless a build-through drew pages
   Target,  // the end state (A3-A7): every lend states what it keeps, overlays ask restoreDisplayedFrame() where the SDK
            // has it (S6), and the app makes no seed, sync or fast-diff call of its own
 };
@@ -63,6 +69,10 @@ inline const char* name(App a) {
       return "A2";
     case App::A3a:
       return "A3a";
+    case App::A7:
+      return "A7";
+    case App::A3:
+      return "A3";
     case App::Target:
       return "target";
   }
@@ -70,7 +80,9 @@ inline const char* name(App a) {
 }
 // The variants this build can run: A2 and later call lendScratch(), which the SDK has from freeink-sdk #27 on.
 inline std::vector<App> appsOfThisBuild() {
-#if SIM_HAS_SCRATCH_LEND && SIM_DUAL
+#if SIM_HAS_SCRATCH_LEND && SIM_DUAL && SIM_HAS_RESTORE_DISPLAYED_FRAME
+  return {App::PreA0, App::A0A1, App::A2, App::A3a, App::A7, App::A3, App::Target};
+#elif SIM_HAS_SCRATCH_LEND && SIM_DUAL
   return {App::PreA0, App::A0A1, App::A2, App::A3a, App::Target};
 #else
   return {App::PreA0, App::A0A1};
@@ -146,11 +158,23 @@ class Sim {
     unsigned fastAsked = 0, differential = 0, clean = 0, gray = 0, promoted = 0, planeWrites = 0;
   } stats;
   bool trace = false;
+  bool turnOff = false;  // every refresh asks for the panel's power-down (GfxRenderer's fadingFix)
+  std::function<uint8_t(uint8_t, int)> boardRead_;  // the board's register answer, wrapped while this Sim lives
 
   Sim(Board& b, App a) : board(b), m(b.model()), app(a) {
     for (int i = 0; i < 64; ++i) fakeLevels[i] = 1, fakeModes[i] = 0;
     fakePanelCommand = -1;
     fakeMillis = 0;
+    // A register read answers from the panel as it stands after every write the driver has sent, as the device does.
+    // settle() feeds the model only after a whole call, so a read inside one (enableRamPingPong()'s check after its
+    // 0x37 write, in begin()) would see the panel from before that call: the driver logged "setting it failed" while
+    // the model swapped its planes.
+    boardRead_ = simRegisterRead;
+    if (boardRead_)
+      simRegisterRead = [this](uint8_t command, int index) {
+        feedPending();
+        return boardRead_(command, index);
+      };
     board.select(d);
     d.begin();
     W = d.displayWidth;
@@ -166,6 +190,7 @@ class Sim {
     violations.clear();  // nothing is on the glass yet
   }
   ~Sim() {
+    simRegisterRead = boardRead_;
 #if SIM_DUAL
     if (arenaLent_) arenaLent_ = false;
 #endif
@@ -344,7 +369,7 @@ class Sim {
     if (!fb()) return;  // "displayBuffer with released framebuffer ignored"
     noteShown(mode);
     armSettleFor(mode);
-    d.displayBuffer(toSdk(mode), false);
+    d.displayBuffer(toSdk(mode), turnOff);
     ++framesShipped_;
     settle(where, true);
   }
@@ -352,14 +377,14 @@ class Sim {
   void triggerAsync(Mode mode, const char* where = "triggerDisplayAsync") {
     if (!fb()) return;
     noteShown(mode);
-    d.triggerDisplayAsync(toSdk(mode), false);
+    d.triggerDisplayAsync(toSdk(mode), turnOff);
     ++framesShipped_;
     settle(where, true);
   }
   void triggerBlockingStart(Mode mode, const char* where = "triggerDisplay") {
     if (!fb()) return;
     noteShown(mode);
-    d.triggerDisplay(toSdk(mode), false);
+    d.triggerDisplay(toSdk(mode), turnOff);
     ++framesShipped_;
     settle(where, true);
   }
@@ -407,7 +432,7 @@ class Sim {
     if (abortAt == 2) return abandonGray();
     d.copyGrayscaleMsbBuffers(fb());
     settle("copyGrayscaleMsbBuffers", false);
-    d.displayGrayBuffer(false);
+    d.displayGrayBuffer(turnOff);
     settle("displayGrayBuffer", false);
     cleanupWithPrevious();
     checkGlass("gray pass", false);
@@ -439,7 +464,7 @@ class Sim {
       clear(0x00);
       draw(msb);
       d.copyGrayscaleMsbBuffers(fb());
-      d.displayGrayBuffer(false);
+      d.displayGrayBuffer(turnOff);
       settle("displayGrayBuffer", false);
     }
     draw(shown);  // redrawFn(): the page again, true
@@ -461,7 +486,7 @@ class Sim {
     shownInverted = d.isInverted();
     shownKnown = true;
     if (mode == Mode::Fast) ++stats.fastAsked;
-    d.displayOnePassFrame(toSdk(mode), false);
+    d.displayOnePassFrame(toSdk(mode), turnOff);
     ++framesShipped_;
     settle("displayOnePassFrame", false);
     checkGlass("displayOnePassFrame", false);
@@ -503,10 +528,13 @@ class Sim {
     return false;
   }
   // Feeds the model what the driver sent since the last call, judges the refreshes it ran, then the glass.
-  void settle(const char* where, bool pushedBw) {
+  void feedPending() {
     auto& bus = d._bus;
     for (const auto& w : bus.writes) m.feed(w);
     bus.writes.clear();
+  }
+  void settle(const char* where, bool pushedBw) {
+    feedPending();
     const unsigned before = stats.clean;
     bool anyDiff = false;
     for (const auto& e : m.events) {

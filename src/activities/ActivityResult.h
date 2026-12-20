@@ -101,6 +101,24 @@ struct DictionarySwitchResult {
   int8_t direction = 1;  // +1 = next in the discovered list, -1 = previous
 };
 
+// What the definition viewer closed for, for the word-selection overlay under it to carry out. The viewer does not
+// own a Dictionary and should not: the overlay already has one open, knows the word, and keeps the definitions looked
+// up one from another (#1122).
+struct DictionaryDefinitionResult {
+  enum class Action : uint8_t {
+    Close,             // Back on a definition looked up on the book page: back to the page
+    Previous,          // Back on one looked up in another definition: that one again, on its page
+    Select,            // Confirm, or a long press on a word: select a word in this definition
+    SwitchDictionary,  // a long Confirm: look the same word up in the next installed dictionary
+    CloseAll,          // a long Back: out of every definition, back to reading
+  };
+  Action action = Action::Close;
+  int16_t page = 0;  // the page the viewer showed
+  // Select from a long press: the point, logical pixels in the viewer's frame. -1 otherwise.
+  int16_t x = -1;
+  int16_t y = -1;
+};
+
 struct StarredPageResult {
   int spineIndex = 0;
   int pageNumber = 0;
@@ -135,8 +153,9 @@ struct DictionarySuggestionResult {
 
 using ResultVariant = std::variant<std::monostate, WifiResult, KeyboardResult, MenuResult, ChapterResult, PercentResult,
                                    PageResult, SyncResult, NetworkModeResult, FootnoteResult, FilePathResult,
-                                   StarredPageResult, PrintedPageResult, DictionarySwitchResult, OpdsProgressionResult,
-                                   ConfirmResult, BookSearchResult, WordSearchResult, DictionarySuggestionResult>;
+                                   StarredPageResult, PrintedPageResult, DictionarySwitchResult,
+                                   DictionaryDefinitionResult, OpdsProgressionResult, ConfirmResult, BookSearchResult,
+                                   WordSearchResult, DictionarySuggestionResult>;
 
 struct ActivityResult {
   bool isCancelled = false;

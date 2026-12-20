@@ -27,10 +27,17 @@ their assumptions (below); the device checks that would confirm them are listed 
 Needs Python 3 and a C++17 compiler (`c++`, or `CXX=...`; the runs of record used MSYS2 g++ 16 on Windows). The SDK
 must be checked out (`git submodule update --init freeink-sdk`), or named with `--sdk`.
 
+The panel models, the boards and the stubs are the SDK's display simulator's ([freeink-sdk/libs/display/FreeInkDisplay/test/host/sim](../../freeink-sdk/libs/display/FreeInkDisplay/test/host/sim), from
+freeink-sdk #47), read from the submodule whatever `--sdk` names, so every tree is judged by the same models. This folder
+holds what is the app's: the harness that restates `HalDisplay`'s and `GfxRenderer`'s calls, the app variants, the A3a
+rows and the smoke runs. A model change goes to the SDK; to run one before it lands, check its branch out in the
+submodule.
+
 ```
 python tools/display-sim/run_all.py                         # the matrix against the submodule: results/summary.txt
 python tools/display-sim/run_all.py --sdk pin=freeink-sdk --sdk mine=../freeink-sdk-branch   # compare two SDKs
 python tools/display-sim/run_all.py --walks 0 --no-single   # hand cases and A3a rows only: 80 s from a fresh build
+python tools/display-sim/run_all.py --power-down            # the walks with Sunlight Fading Fix on
 python tools/display-sim/run_all.py --summary-only          # tabulate results/ again
 
 python tools/display-sim/run_sim.py --flavour c3 -- --board pp-off --app A2 --walks 0
@@ -49,10 +56,11 @@ results of the tags it runs.
 | Flag | Meaning |
 |---|---|
 | `--board SUBSTR` | only boards whose id contains it |
-| `--app NAME` | one app variant (`pre-A0`, `A0+A1`, `A2`, `A3a`, `target`) |
+| `--app NAME` | one app variant (`pre-A0`, `A0+A1`, `A2`, `A3a`, `A7`, `A3`, `target`) |
 | `--walks N`, `--len L`, `--seed S` | random walks (`--walks 0`: none) |
 | `--no-cases` | skip the hand cases and the A3a rows |
-| `--trace CASE` | print every refresh of one hand case (`L1-gray`, ...) or A3a row (`a3a-a`, `a3a-b`, `a3a-a-ref`) |
+| `--power-down` | every walk starts with `PowerDownOn`: Sunlight Fading Fix's power-down after every refresh |
+| `--trace CASE` | print every refresh of one hand case (`L1-gray`, ...) or A3a row (`a3a-a`, `a3a-b`, `a3a-a-ref`, `a3a-lend`, `a3a-bb`, `a3a-img`, `a3a-bbt`) |
 | `--replay Op[:arg],Op,...` | run one sequence and trace it; a shrunk sequence from the summary pastes in with ` > ` replaced by `,` |
 
 Per-process choices: `SIM_STICKY=ssd2677` (the Sticky's driver caches its probe; `run_all.py` runs both),
@@ -65,8 +73,8 @@ change.
 ## The app variants
 
 The app's call sequences, one variant per step of the refactor. A variant that needs an SDK call the tree lacks is
-left out of that build: `lendScratch()` came with freeink-sdk #27, `restoreDisplayedFrame()` is step S6 and not
-written yet.
+left out of that build: `lendScratch()` came with freeink-sdk #27, `restoreDisplayedFrame()` with S6 (freeink-sdk
+#32).
 
 | Variant | App | Needs |
 |---|---|---|
@@ -74,6 +82,8 @@ written yet.
 | `A0+A1` | #1077 and #1078: seed RED and sync the write buffer before those two lends | any SDK |
 | `A2` | #1083: the two lends keep the page (`ScratchLend(PageStaysOnGlass)`) and end `Unknown`; the page prewarm lends `FrameBeingDrawn` after the clear | `lendScratch()` |
 | `A3a` | branch `perf/reader-keep-lend`: the two lends end `DisplayedFrame`; the prewarm keeps the page and clears after | `lendScratch()` |
+| `A7` | #1113: A3a's lends; an overlay takes `restoreDisplayedFrame()`, and where it says no draws over the write buffer as it stands, flagged where that is not the frame on the glass | `lendScratch()`, `restoreDisplayedFrame()` |
+| `A3` | branch `refactor/reader-lends-scratchlend`: A7, and the reader's lends that draw nothing keep the page unless a pre-render waits in the write buffer (`quietLendKeeps`); the picture warm writes the caches alone and keeps the page; Background-B lends through `lendScratch()` and comes back as the frame on the glass unless a build-through drew pages | `lendScratch()`, `restoreDisplayedFrame()` |
 | `target` | the end state (A3 to A7): every lend states what it keeps, no seed, sync or fast-diff call from the app; overlays ask `restoreDisplayedFrame()` where the SDK has it | `lendScratch()` |
 
 A new step of the refactor gets a variant: add it to `App` in `sim/Sim.h` and give each operation in `sim/Ops.h` the
@@ -83,16 +93,22 @@ calls that step makes.
 
 | Path | What |
 |---|---|
-| `run_sim.py` | builds one executable per flavour: the SDK's `FreeInkDisplay.cpp` and that env's drivers, copied beside `stubs/`, compiled with the env's `-D` set |
+| `run_sim.py` | builds one executable per flavour: the SDK's `FreeInkDisplay.cpp` and that env's drivers, copied beside the SDK simulator's `stubs/`, compiled with the env's `-D` set |
 | `run_all.py` | the matrix and the summary |
-| `stubs/` | Arduino, SPI, FreeRTOS, BoardConfig, the recording `EpdBus`, and for the T5S3 a LovyanGFX stand-in |
-| `sim/Model.h` | `PanelModel` (the glass, refresh events), `Board`, the registry |
-| `sim/Sim.h` | the harness: `HalDisplay`'s and `GfxRenderer`'s calls restated, the app variants, and the checker |
+| `sim/Sim.h` | the harness: `HalDisplay`'s and `GfxRenderer`'s calls restated, the app variants, and the checker. First on the include path, so the SDK's boards take it in place of the SDK's own `Sim.h` |
 | `sim/Ops.h` | the operations, the walk executor, the shrinker |
 | `sim/main.cpp` | hand cases, A3a rows, walks, replay |
-| `sim/models/*.h`, `sim/models/*.md` | one model per controller family and its evidence notes |
-| `sim/boards/*.h` | one board per panel constellation: profile, driver singleton, model |
 | `sim/smoke*.cpp` | per-family smoke runs the models were validated with (`--test`) |
+
+From the SDK's simulator ([freeink-sdk/libs/display/FreeInkDisplay/test/host/sim](../../freeink-sdk/libs/display/FreeInkDisplay/test/host/sim)):
+
+| Path there | What |
+|---|---|
+| `stubs/` | Arduino, SPI, FreeRTOS, BoardConfig, the recording `EpdBus`, and for the T5S3 a LovyanGFX stand-in |
+| `Model.h` | `PanelModel` (the glass, refresh events, named assumptions), `Board`, the registry |
+| `models/*.h`, `models/*.md` | one model per controller family and its evidence notes |
+| `boards/*.h` | one board per panel constellation: profile, driver singleton, model |
+| `KeptBuffers.h` | the buffers each driver keeps for life, freed before a board rebuilds its driver |
 
 A flavour is one firmware env's compile of the library:
 
@@ -113,8 +129,16 @@ The four X4 SSD1677 boards are the four answers the option register can give `Ss
 the bit set in OTP; clear and the write takes; clear and the write does not take; the register unreadable. Where a
 driver never reads the register (X4 Pro, X4 Classic, Sticky), both states are boards.
 
-The models read `BoardConfig::ACTIVE` through `stubs/BoardConfig.h`, not the real header, because the real one fixes
-the board at compile time. That stub is the one file that has to follow the SDK's `BoardConfig.h` by hand.
+A register read first feeds the model every write the driver has sent (`Sim::feedPending()`), as on the device. Until
+2026-12-12 the model got the writes only at the end of each facade call, so `enableRamPingPong()`'s check after its
+`0x37` write, inside `begin()`, read the bit still clear: on `pp-set` the driver ran as if the write had failed while
+the model swapped its planes. On the `witchhunt` tip `d4fac965` no row changed with the fix; the older trees under
+"Results of record" were not run again. A driver that acts on the read-back (the kept plane,
+`FastBaseline::OldPlaneKept`) does see it.
+
+The models read `BoardConfig::ACTIVE` through the SDK simulator's `stubs/BoardConfig.h`, not the real header, because
+the real one fixes the board at compile time. That stub is the one file that has to follow the SDK's `BoardConfig.h`
+by hand.
 
 ## The checker
 
@@ -156,11 +180,19 @@ supports; a board without a feature skips its operation in the hand cases.
 | `LendDuringRefresh` | first-open indexing while the popup paints (`ReaderActivity`) |
 | `StandingLend` | Bluetooth's standing lend (`BleRadio`) |
 | `SeedRed`, `InvertToggle` | `syncRedRamFromFrameBuffer`; Dark Mode on or off and the redraw |
+| `ReaderLend` | a reader lend that draws nothing (star parse, image lane, note capture); an odd argument stages a pre-render first and shows it after |
+| `BackgroundBorrow` | Background-B's borrow, quiet or with a build-through where `BuildThroughGate::mayBegin` lets it; a build-through draws none, one or two pages |
+| `ImagePage` | `RenderedPage` with the picture warm's lend before the prewarm (`EpubReaderActivity::renderContents`) |
+| `PowerDownOn` | Sunlight Fading Fix on: every later refresh asks for `turnOff`. Not drawn by the walks, so the walks of record stay as they are; `--power-down` starts every walk with it |
 
-The hand cases are L1 to L4 of the handover, in their variants, and seven controls (17 in all). The A3a rows are
-`a-ref` (no lend), `a` (the build page's lend, the deferred gray pass, a one-pass turn) and `b` (a one-pass turn
-whose prewarm lends). Each row reports whether the facade still tracks the displayed frame, whether
-`beginOnePassMask()` accepted, the hard violations, gray left outside the new page, and popup ink left on the glass.
+The hand cases are L1 to L4 of the handover, in their variants, seven controls, and `fade-menu` and `fade-lend`
+(#1115: a power-down after every refresh), 19 in all; the results of record before 2026-12-15 have 17. The A3a rows are
+`a-ref` (no lend), `a` (the build page's lend, the deferred gray pass, a one-pass turn), `b` (a one-pass turn
+whose prewarm lends), and for A3 `lend` (a reader lend that draws nothing), `bb` (Background-B's quiet borrow) and
+`img` (row `b` with the picture warm first) and `bbt` (Background-B's borrow with a build-through that ends before
+any page is turned), each followed by a one-pass turn. Each row reports whether the facade
+still tracks the displayed frame, whether `beginOnePassMask()` accepted, the hard violations, gray left outside the
+new page, and popup ink left on the glass.
 
 A failing walk is shrunk greedily (drop operations while the first violation keeps its kind) and reported once per
 distinct result with its count.
@@ -193,10 +225,20 @@ states, the X3 UC8253); the other 21 print `n/a`. On pin and tip, `A3a` and `tar
 `beginOnePassMask()` accepts in rows `a` and `b`; `pre-A0`, `A0+A1` and `A2` lose it and go two-pass, as today. No
 variant leaves a hard violation in the rows except `pre-A0`'s row `a` on pin: the L1 shape, on all five.
 
+Since 2026-12-15 the SSD1677 X4 Pro and X4 Classic compose too, in both ping-pong states: nine boards, and 17 print
+`n/a`. Their builds never lend the second buffer, so every row in every variant keeps the displayed frame and goes
+one-pass, with no hard violation; their 17 cases and 200 walks are clean with and without it.
+
+**A3 rows and walks** (master's pin `0761be1d`). In rows `lend`, `bb`, `img` and `bbt` the `A3` variant keeps the
+displayed frame and `beginOnePassMask()` accepts on all five; `A7` loses it and goes two-pass, leaving 1,077 gray
+pixels on the X4 and 1,074 on the X3. `A3`'s walks fail on no board; `A7`'s fail 11 to 14 of 200 on each of the eight
+C3 boards, an overlay drawn over a write buffer the display does not know.
+
 **The `target` walks** fail through a lend that keeps the displayed frame (`lendScratch(DisplayedFrame)`) taken while
 a deferred async FAST is pending, followed by pushes while lent: the first such push diffs against the wrong plane
-(71,177 px on the X4). Shrunk: `ReleaseSession > PageFastDeferred > LendScreen` (X4) and
-`PageFastDeferred > LendScreen` (X3 UC8279). In `A2` and `A3a` the lends that push while out do not keep the
+(61,922 px on the X4 in the run with A3's operations; 2 walks of 200 with ping-pong off or unread, 6 on the X3
+UC8279). Shrunk: `ReleaseSession > PageFastDeferred > LendScreen` and `StandingLend > PageFastDeferred > LendScreen`
+(X4), `PageFastDeferred > LendScreen` (X3 UC8279). In `A2` and `A3a` the lends that push while out do not keep the
 displayed frame, and their walks are clean; the target design's do, and the SDK has to settle this before A5. Replay:
 
 ```
@@ -214,7 +256,8 @@ FAST; the three SSD1677 Picco panels the same in `smoke_picco`), and the same sh
 ## Models and their evidence
 
 Datasheets: [docs/vendor/](../../docs/vendor/) (`ssd1677.pdf`, `SSD2677.pdf`, `UC8179.pdf`, `UC8253.pdf`). There is no
-UC8279 sheet. Full notes, with every command a model interprets, per file:
+UC8279 sheet. Full notes, with every command a model interprets, per file, beside the models in the SDK
+([freeink-sdk/libs/display/FreeInkDisplay/test/host/sim/models](../../freeink-sdk/libs/display/FreeInkDisplay/test/host/sim/models)):
 
 | Model | Boards | From the sheet | From the driver or a device record | Notes |
 |---|---|---|---|---|
@@ -230,9 +273,10 @@ A model never looks at what the host meant: it applies its rule to the controlle
 
 The assumptions that a C1 or C2 verdict rests on, with the shortest device check for each, are in the handover's
 "Verification so far". The rest (gray tones, cases outside the walks) are in the notes. The headline ones: the
-SSD1677's OTP mode 2 drives only pixels whose RED and BW bits differ (A-SSD-1); ping-pong copies BW to RED after every
-mode-2 activation (A-SSD-2); the X3's N2OCP copies new to old after every refresh (A-X3-3); an UltraChip X4 at the
-forced 90 C bank is differential (A-UCX4-1).
+SSD1677's OTP mode 2 drives only pixels whose RED and BW bits differ (A-SSD-1); ping-pong swaps BW and RED after every
+mode-2 activation, and a power-down on its own undoes it (A-SSD-2, read back on an X4 on 2026-12-11 and 2026-12-15);
+the X3's N2OCP copies new to old after every refresh (A-X3-3); an UltraChip X4 at the forced 90 C bank is differential
+(A-UCX4-1).
 
 ## Findings beyond the refactor
 

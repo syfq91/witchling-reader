@@ -22,6 +22,7 @@ truncates the file in place.
 | `recent-books.bin` | `RecentBooksStore` (`RecentBooksFile`) | header version 1 | The books lately opened, at most 100 (not the `recent.bin` of CrossPoint's binary settings, long gone, which a card may still carry and nothing reads): a 512 B header (`RCNT`, version, slot count, slot size), a table of 100 x 8 B entries (FNV-1a hash of the book's path, 0 when free; the sequence it was last opened in, the highest the newest) and a 1 KB slot per book (record version, metadata stamp, the lengths and bytes of path, title, author, series and cover path, CRC-32), entry i describing slot i. Written in place: a reopened book its entry, a removal its entry, a new book its slot and then its entry. A row counts when its slot's CRC holds; a path that no longer hashes to its entry puts the entry right. Grows a slot at a time |
 | `recent.json` | (older firmware) | `fontSizeOrderV` (2) | The list before `recent-books.bin`, at most 10 books, with each book's own settings before `overrides.bin`. Read once into `recent-books.bin` (its rows' settings into their books' `overrides.bin`), then deleted |
 | `wifi.json`, `opds.json`, `koreader.json` | `JsonSettingsIO::saveWifi`, `saveOpds`, `saveKOReader` | none | Credentials, obfuscated with the key of the reader that saved them, which `wifi.json` names in `lastKnownMacAddress` and the other two in `keyId`, so a card moved to another reader still decodes; `wifi.json` also keeps `arrivedFrom`, the reader it was re-keyed from when the card moved. A file without `keyId` (older firmware) gets one the first time it loads if its passwords decode to plausible text with this reader's key and `wifi.json` does not say the card came from another reader; otherwise it is left as it is, and no later save records a `keyId` until those passwords are entered again. The web file endpoints refuse them (`lib/FsHelpers/ProtectedPaths.h`) |
+| `lcp.json` | `LcpStore` (`src/LcpStore.h`) | `v` = 1 | Library loans (Readium LCP): the reader's enrolment with the LCP service (`deviceId`, and the `publicKey` it was given for; the private key is not stored but remade from the device secret), and per library (`providers`) the key the last working passphrase made, obfuscated as the credentials above are, with `keyId`. The web file endpoints refuse it (`lib/FsHelpers/ProtectedPaths.h`) |
 | `weather_settings.json`, `weather_cache.json` | `WeatherSettingsStore`, `WeatherClient::saveCache` | cache: `layout=2` in `requestSignature` | Weather settings, the location in millionths of a degree (`latitudeE6`, `longitudeE6`) and as the decimal `latitude` and `longitude` that older firmware reads (a file with only those is read as that firmware held them); and the last forecast, its numbers in `lib/Weather/WeatherUnits.h`'s integer units (dropped when its `requestSignature`, which names the layout, no longer matches the settings) |
 | `autosync.json` | `AutoSyncState::saveToFile` | none | KOReader auto-sync state |
 | `language.bin` | `I18n::saveSettings` | `SETTINGS_VERSION` (2) | `u8` version, then the UI language's code; version 1 (an enum index) is migrated. See [i18n.md](i18n.md) |
@@ -36,7 +37,8 @@ truncates the file in place.
 | `web/` | `WebAssets` (`POST /api/web/install`, staged via `web.new/` and `web-download.bin`) | `web_bundle::PAGES_ID` / `WEB_API_VERSION` | Unpacked gzip-compressed web interface assets verified against the build's SHA-256 bundle hash |
 | `flash-area.img` | `FlashArea` (`CardImageFile`) | mirrors `spiffs` partition | Card-backed PSRAM flash-area image on PSRAM boards without a usable `spiffs` partition, synced on planned restart and before deep sleep |
 | `library/library.bin` | `LibraryPublish` | `library::VERSION` (3) | The Library's book index: [below](#librarybin) |
-| `fileindex/<hash>.idx` | `FileIndex` | `INDEX_VERSION` (2) | A large folder's sorted listing, magic `CPFI`; `<hash>` is FNV-1a 64 of the folder's path |
+| `fileindex/<hash>.idx` | `FileIndex` | `INDEX_VERSION` (2) | A large folder's sorted listing, magic `CPFI`, one per folder and view; `<hash>` is FNV-1a 64 of the folder's path, with the view's filter id (`FileBrowserModel::indexFilter()`) folded in for every view but Books |
+| `fileindex/runs.a`, `fileindex/runs.b` | `FileIndex` | none (scratch) | Sorted runs of a folder's sort keys while its `.idx` is built: one run when the heap holds every key, else runs merged pass by pass |
 | `fileindex/ties.a`, `fileindex/ties.b` | `FileIndex` | none (scratch) | Temporary external-sort tie-breaking run files written while building a folder's `.idx` |
 | `fonts/<Family>/<Family>_<size>.cpfont` | Font Manager, web upload | `CPFONT_VERSION` (4) in `lib/EpdFont/SdCardFont.cpp` | SD fonts; one of another version is refused. Downloads are staged in `<Family>__staging/` and swapped in. See [contributing/font-cache-structures.md](contributing/font-cache-structures.md) |
 | `hyphenation/hyph-<code>.cphyph` | Font Manager | `hyphpack::kVersion` (1) | One language's hyphenation pack, magic `CPHY`: [below](#hyphenation-packs-cphy-and-the-store-whhs). The same file in CrossInk's `/.crossink/hyphenation/` is read when this folder lacks it |
@@ -46,16 +48,27 @@ truncates the file in place.
 | `opds_<hash>_disc.json` | `saveOpdsDiscovery` | `"v"` (`OPDS_DISCOVERY_VERSION`, 2) | An OPDS server's navigation entries and search template; `<hash>` is FNV-1a of the server's URL. Version 2: a template from an OpenSearch description is its Atom one |
 | `epub_<hash>/`, `xtc_<hash>/`, `txt_<hash>/` | | | One per book: next table |
 
-The JSON files above but `state.json` (`settings.json`, the three credential stores, `autosync.json`, both weather
+The JSON files above but `state.json` (`settings.json`, the four credential stores including `lcp.json`, `autosync.json`, both weather
 files, `opds_<hash>_disc.json`) go through `JsonFile::save()` (`lib/Serialization/JsonFile.h`): written whole or not
 at all. A document that ran out of memory as it was built, or a text shorter than `measureJson()` says (ArduinoJson's
 String writer stops appending, without an error, when the String cannot grow), is refused and logged, and the file on
-the card stays as it was. `state.json` is streamed to its file and checked against `measureJson()` the same way.
+the card stays as it was. The old file waits as `<file>.bak` while the new one moves in, so a save cut short between
+the two leaves that alone. At a boot that follows neither a sleep nor a planned restart (the sleep log in
+`bootdiag.bin` tells), `JsonFile::recoverCutSaves()` puts every such `.json.bak` of `/.crosspoint` back before anything
+is loaded, and removes one whose file is there. `state.json` is streamed to its file and checked against
+`measureJson()` the same way.
 It is rewritten in place, as `FileReplace` would have to create names in a `/.crosspoint` that holds a folder per
 book (each a scan of the whole folder), so a save writes `state-copy.json` first: a save cut short leaves one of the
 two whole, and a `state.json` that is there but cannot be read is loaded from the copy. A wake's saves skip the copy
 (they come before the book opens); one of them cut short loads the copy of the last sleep, which resumes into the
 book once more.
+
+The firmware's other files that are replaced whole (`overrides.bin`, both bookmark files, `ble-remotes.bin`,
+`plugin-hosts.json`, `home.json`, `wanted-hosts`, a plugin's outbox, `lang/strings.bin`, a book's `.key`,
+`/sleep/weather.bmp`) go through `FileReplace::replaceOwn()`: the old file waits as `<file>.old`, and one a cut save left
+goes back, or goes away beside its file, before the next save. `FileReplace::replace()`, for the files the user names,
+refuses over a `.old` instead, which may be theirs. The loaders of settings (`overrides.bin`, the bookmarks,
+`ble-remotes.bin`, `plugin-hosts.json`, `home.json`) also look for it when the file is missing.
 
 ### Per book
 
@@ -102,8 +115,8 @@ Every file in it has the format given here, behind a 512-byte header, and enciph
 
 Builds also write scratch files that they remove when done: `spine.bin.tmp`, `toc.bin.tmp` and
 `toc.spine.tmp` (each TOC entry's spine item, `s16` in TOC order) (`BookMetadataCache`), `.items.bin` (`ContentOpfParser`), `.tmp.css` and `css_rules.compile.tmp` (the
-CSS pass), `spines/<n>/anchors_<spine>.tmp` (a section's anchor map), `footnotes.bin.idx`,
-`images.pending.tmp`, and an XTC's `*.t2bit` and `page_preview.*`.
+CSS pass), `spines/<n>/anchors_<spine>.tmp` (a section's anchor map), `spines/<n>/preview_<spine>.tmp` (a page laid out
+alone for a change on the Layout tab, `Section::setPagePreview()`), `footnotes.bin.idx`, `images.pending.tmp`, and an XTC's `*.t2bit` and `page_preview.*`.
 
 ### Elsewhere on the card
 
@@ -424,7 +437,7 @@ count x {
 `css_fonts.bin` holds the book's `@font-face` rules (`CssParser::loadFontFaces`, read one at a time by `CssParser::nextFontFace`), in source order, for its embedded fonts: at most `MAX_FONT_FACES` (32). Absent when the book declares none.
 
 ```text
-u8  version             CSS_CACHE_VERSION (38)
+u8  version             CSS_CACHE_VERSION (39)
 then, to the end of the file, one record per face {
     u16 weight          font-weight, 100-900 (normal 400, bold 700)
     u8  italic          1 when font-style is not normal
@@ -472,7 +485,7 @@ u8  printedPageLength   0 when the label is longer than 15 bytes
 u32 visibleOffset       where the page starts in the chapter's text (VisibleText.h), under any layout
 ```
 
-Everything after `percent` is optional. The reader writes the first 7 bytes as pages turn, and the paragraph and the status-bar tail when it closes the book (`EpubReaderActivity::onExit`); the tail is for the sleep screen, which cannot lay the book out to count pages itself. `EpubProgressRecord::decode` accepts 4, 6, 7, 9 and 14 or more bytes: a 5-byte file is a torn write and is rejected, and a record torn inside the tail keeps what came before it. Every format's record is written over the old one (`RecordFile`, `lib/FsHelpers/RecordFile.h`), so a save cut short leaves one of the two, never an empty file. The progress badge in book lists reads only the percent byte (`BookProgressPresentation`).
+Everything after `percent` is optional. The reader writes the first 7 bytes as pages turn, and the paragraph and the status-bar tail when it closes the book (`EpubReaderActivity::onExit`); the tail is for the sleep screen, which cannot lay the book out to count pages itself. `EpubProgressRecord::decode` accepts 4, 6, 7, 9 and 14 or more bytes: a 5-byte file is a torn write and is rejected, and a record torn inside the tail keeps what came before it. Ten bytes are a CrossPoint record (`u16 spine`, `u16 page`, `u16 pageCount`, `u32` text offset), from a card that was in a reader with CrossPoint 1.5 to 2.0: only its page is taken. Every format's record is written over the old one (`RecordFile`, `lib/FsHelpers/RecordFile.h`), so a save cut short leaves one of the two, never an empty file. The progress badge in book lists reads only the percent byte (`BookProgressPresentation`).
 
 **XTC**: `u32 page`, `u8 percent`. **TXT and Markdown**: `u16 page`, `u32` byte offset of the page, `u8 percent`. The reader reopens at the 7-byte record's offset, which lands on the same text after a font, margin or orientation change; when the offset is at or past the end of the file, or the record is shorter (older firmware, the 6-byte one a bookmark jump writes), the page gives the position.
 
@@ -563,7 +576,7 @@ that do not fit the file, make it invalid, and a build replaces it.
 
 | Section | Layout |
 |---|---|
-| Header, 48 B | magic `WLIB`; `u8` version (3); `u8` flags (bit 0: partial, the card held more than 2,000 books); `u8` acceptRules (bit 0: the *Show Hidden Files* setting the walk used; bits 1-7: the revision of what the walk always leaves out, now 2: 1 added `holdsNoBooks` at any depth, 2 the firmware's own files at the root); `u8` reserved; `u32` buildGen; `u16` bookCount, authorCount, newCount; `u16` reserved; `u32` offsets of the five sections below; `u32` blob length; `u32` newestDate, the newest date among the books and the folders the walk listed (0 for none) |
+| Header, 48 B | magic `WLIB`; `u8` version (3); `u8` flags (bit 0: partial, the card held more than 2,000 books); `u8` acceptRules (bit 0: the *Show Hidden Files* setting the walk used; bits 1-7: the revision of what the walk always leaves out, now 2: 1 added `holdsNoBooks` at any depth, 2 the firmware's own files at the root); `u8` authorKeys, the revision of how the author hashes were made (`library::AUTHOR_KEYS_REVISION`, now 1; 0, the byte's value before it was used, hashed the name as written); `u32` buildGen; `u16` bookCount, authorCount, newCount; `u16` reserved; `u32` offsets of the five sections below; `u32` blob length; `u32` newestDate, the newest date among the books and the folders the walk listed (0 for none) |
 | Records | bookCount × 24 B, **in identity order**: `u32` identity, authorHash, date (FAT `date << 16 \| time`), pathOff, sidecarSig, firstSeen |
 | New | newCount (≤ 10) × `u16` record index, newest first |
 | Authors | authorCount × 12 B, **in sort-key order**: `u32` hash, nameOff; `u16` firstBook, count |
@@ -574,6 +587,12 @@ that do not fit the file, make it invalid, and a build replaces it.
 name, lower-cased, and its size (`LibraryKeys::bookIdentity`), so a book moved to another folder keeps
 its record and its `firstSeen`. Its sidecar signature is FNV-1a of its `.opf` sidecar's size and date;
 when it changes, the next build looks the author up again.
+
+An author's hash is FNV-1a of the primary author's name folded (`LibraryKeys::fold`), read surname first
+when it holds one comma, with only its letters and digits and its other scripts' characters kept
+(`LibraryKeys::authorHash`): "Abel,Barbara" and "Barbara Abel" are one author. The next visit to New or
+Authors rebuilds an index of another `authorKeys`, and that build makes each author's hash again from
+the name the index stores.
 
 Reserved author hashes: `0`, no author ("Unknown author"); `0xFFFFFFFF`, not known yet ("Not yet
 indexed"). Reserved sidecar signatures: `0`, no sidecar; `0xFFFFFFFF`, a sidecar the walk could not
@@ -752,7 +771,9 @@ produces; a power cut leaves at worst bytes nothing references.
   - *The epoch limits.* The epochs a slot can name must stay distinct in 12 bits. A rebuild is due 2,048 epochs after
     the last one's `base`, and waits for an open; the hard bound is 3,968 (4,096 less two rings of 64 segments): no
     segment gets an epoch that far past the base until the index is rebuilt, in idle time if need be.
-- **The identity** is FNV-1a over the families' identities in the set's order (`ttf::setIdentity`); a family's is
+- **The identity** is FNV-1a over the families' identities in the set's order followed by the stem-fitter version
+  (`ttf::kStemFitVersion`, 2; `ttf::setIdentity`), so stem-fitter updates rebuild the glyph store without invalidating
+  laid-out sections; a family's identity is
   FNV-1a over each style file's name, then its size, FAT date and time and table directory digest (`u32`, `u16`,
   `u16`, `u32`, little-endian), and the engine's render version (`ttf::kRenderVersion`, 4; `ttf::familyIdentity`).
   The digest is FNV-1a over the sfnt version and each directory record's tag, checksum, offset and length, all `u32`

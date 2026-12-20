@@ -25,6 +25,14 @@ class HalDisplay {
   // (used by Quick Resume to bring back the last reader page without a boot screen).
   void begin(bool seamless = false);
 
+  // Starts the panel on the other core and returns; begin() then waits for what is left of it. For setup(), ahead of
+  // the card's mount and the settings: 200-350 ms of resets and busy waits that need neither. Does nothing where the
+  // panel cannot start beside the card (HalCapabilities::panelStartsBesideCard()).
+  //
+  // Only once the boot is sure to go on to begin(): one of the Picco's panels paints itself white as it starts, and
+  // others raise their supplies, so a press that the wake gate refuses must not get here.
+  void startBesideCard();
+
   // Display dimensions
   static constexpr uint16_t DISPLAY_WIDTH = EInkDisplay::DISPLAY_WIDTH;
   static constexpr uint16_t DISPLAY_HEIGHT = EInkDisplay::DISPLAY_HEIGHT;
@@ -62,6 +70,10 @@ class HalDisplay {
   // the reader's inline AA -- must ask this rather than infer it from the board,
   // or they pay the plane/gray/restore cost with no overlap to hide it in.
   bool supportsAsyncRefresh() const;
+  // Whether this panel's driver can return while its waveform runs at all: supportsAsyncRefresh() less Dark Mode's
+  // inversion, which turns that off for as long as it lasts. For what a screen offers on this panel (a setting that
+  // pays only with an overlapping refresh), which must not come and go with Dark Mode. False before begin().
+  bool panelRefreshesAsync() const;
   // The gray pass of a two-pass page stays the deferred one on this panel although its refresh can overlap work.
   // A driver that starts to defer moves its panel to the inline pass by that alone (usesDeferredAa() asks
   // supportsAsyncRefresh()), which waits AA_SETTLE_MS for a press before its gray and holds the render lock to its
@@ -72,6 +84,8 @@ class HalDisplay {
   //  - the Murphy's UC8253, whose driver defers as well (Uc8253MurphyDriver::displayStart). With that driver its
   //    two-pass pages took the deferred pass on the device, none the inline one (2026-11-17); it has not been run
   //    inline.
+  //  - the EEGO A4's UC8279C, whose driver defers a B/W refresh (Uc8279cA4Driver::displayStart) since 2026-12-12. Its
+  //    text pages go out in one refresh, and a two-pass page has only ever run the deferred pass.
   // By the SDK's controller identity, so a Picco with an SSD1677 panel keeps the inline pass it has. The X3's UC8253
   // answers true as well, which changes nothing there: it defers for asyncRefreshHoldsFrameBuffer().
   bool keepsDeferredGrayPass() const;
@@ -124,7 +138,8 @@ class HalDisplay {
   void refreshVcom();
   void deepSleep();
   // A page turn's refresh is coming: start the panel's power-on now, so it runs while the page is drawn (the sunlight
-  // fading fix powers the panel down after every refresh). Nothing when the rails are up.
+  // fading fix powers the panel down after every refresh). Nothing when the rails are up, nor while a refresh is still
+  // pending: the call returns without waiting for it.
   void beginPanelPowerOn();
 
   // Access to frame buffer
@@ -135,6 +150,11 @@ class HalDisplay {
   // from two refreshes ago — partial repaints that patch a few regions and
   // re-display must call this first. No-op in single-buffer mode.
   void syncWriteBufferFromActive() const;
+  // The next draw is an overlay on what the panel shows: put that frame in the write buffer and return true, where the
+  // display knows it. Where it does not (the secondary lent or released, or back from a lend or a realloc nobody
+  // vouched for, until the next full push) it changes nothing and returns false: the caller redraws its frame, or draws
+  // over the write buffer as it stands knowing that. Touches no panel RAM. See FreeInkDisplay::restoreDisplayedFrame.
+  bool restoreDisplayedFrame() const;
 
   // Release both frame buffers back to the heap (~52KB on X3, ~48KB on X4 each,
   // so ~104KB / ~96KB total). Call only after the final displayBuffer(); the
@@ -284,7 +304,7 @@ class HalDisplay {
   // Every gray level in the gray passes drawn over a black and white frame. The EEGO A4's panel otherwise draws the
   // dark one black, which suits text and costs a picture a tone. No-op elsewhere. Held by OverlayFullToneScope.
   void setOverlayFullTone(bool fullTone);
-  // One-pass text on a board without the memory to stage planes (the X3, the X4): see
+  // One-pass text with no memory beyond the two frame buffers (the X3, and the X4 family with an SSD1677): see
   // FreeInkDisplay::beginOnePassMask(). The mask is the buffer that held the frame on screen; null sends the
   // caller down its two-pass path.
   bool composesOnePassText() const;
@@ -361,7 +381,9 @@ class HalDisplay {
   //
   // A FAST refresh diffs against the previous frame the host keeps (the secondary buffer, or
   // RED seeded from it), so lending or releasing the secondary costs FAST refreshes unless RED
-  // is seeded first. False on the X3, whose controller keeps its own baseline (DTM1).
+  // is seeded first. False where the controller keeps its own baseline: the X3 (DTM1), and an X4
+  // whose RAM ping-pong reads on, which keeps RED at the frame on the glass itself (shown on the
+  // camera stand, docs/design/x4-ram-ping-pong.md). There a release costs no FAST refresh.
   bool fastRefreshNeedsHostFrame() const;
   // An async refresh keeps the live frame buffer in use, and the refresh pending, until it
   // completes -- for the whole waveform (the X3).
@@ -397,6 +419,10 @@ class HalDisplay {
 
  private:
   EInkDisplay einkDisplay;
+  // The panel's own part of begin(): which controller it has, then its reset and registers.
+  void startPanel();
+  // Given when the start that startBesideCard() began is through; null when begin() starts the panel itself.
+  SemaphoreHandle_t startedBesideCard = nullptr;
   uint8_t pendingX3SettlePasses = 0;
   // The refresh count when begin() ran: a refresh that finds it unchanged is the first since begin().
   uint32_t panelSeqAtBegin = 0;

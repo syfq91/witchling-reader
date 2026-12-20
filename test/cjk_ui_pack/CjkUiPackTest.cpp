@@ -228,10 +228,8 @@ TEST(CjkUiPackFiles, DrawWhatTheFlashFacesHoldBitForBit) {
     const EpdFontData* face;
     Region region;
     unsigned points;
-  } pairs[] = {{&cjk_ui_ja_10, Region::Japanese, 10},
-               {&cjk_ui_ja_12, Region::Japanese, 12},
-               {&cjk_ui_zh_10, Region::SimplifiedChinese, 10},
-               {&cjk_ui_ko_10, Region::Korean, 10}};
+  } pairs[] = {{&cjk_ui_ja_10, Region::Japanese, 10},           {&cjk_ui_ja_12, Region::Japanese, 12},
+               {&cjk_ui_zh_10, Region::SimplifiedChinese, 10},  {&cjk_ui_ko_10, Region::Korean, 10}};
   for (const auto& pair : pairs) {
     const FileFont file = readCpfont(packPath(pair.region));
     const FileStyle& style = file.styles[cjk_ui_pack::styleFor(static_cast<uint8_t>(pair.points))];

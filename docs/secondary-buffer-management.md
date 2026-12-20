@@ -54,8 +54,10 @@ below; like every S3 board they keep their secondary (section 5). Controller ove
 
 ## 3. The host buffers
 
-`FreeInkDisplay::begin()` allocates two framebuffer-sized heap blocks (`frameBuffer0`, `frameBuffer1`)
-with plain `malloc` (`FREEINK_FB_PSRAM` is off on every board). The firmware is always
+`FreeInkDisplay::begin()` allocates two framebuffer-sized heap blocks (`frameBuffer0`, `frameBuffer1`).
+`BoardConfig.h` enables `FREEINK_FB_PSRAM = 1` whenever `BOARD_HAS_PSRAM` (or `FREEINK_DEVICE_PICCO`) is set,
+so all ESP32-S3 boards allocate the framebuffers in PSRAM (`MALLOC_CAP_SPIRAM`, with fallback to internal DRAM),
+while ESP32-C3 boards allocate them in internal RAM with `malloc`. The firmware is always
 dual-buffer: it never defines `EINK_DISPLAY_SINGLE_BUFFER_MODE`.
 
 | Pointer | Meaning |
@@ -75,8 +77,10 @@ frameBuffer       = the frame pushed before it (one generation stale)
 These do **not** swap:
 - `displayGrayBuffer()`: the two-push AA flow relies on `frameBufferActive` still holding the base it
   pushed.
-- `displayGrayscaleFrame()`, `triggerGrayscaleFrame()`, `displayGray8Canvas()`: the only driver that
-  supports them (LGFX) diffs against its own buffer.
+- `displayGrayscaleFrame()`, `triggerGrayscaleFrame()`, `displayGray8Canvas()`: each supporting driver tracks its own
+  panel/gray state rather than swapping the host 1-bit buffers (`supportsGrayFrame()` is implemented by 4 drivers —
+  `LgfxEpdDriver`, `Uc8179Driver`, `Ssd2677Driver`, `Uc8253MurphyDriver` — and `borrowGray8Canvas()` /
+  `displayGray8Canvas()` by 3 drivers — `LgfxEpdDriver`, `Uc8179Driver`, `Ssd2677Driver`).
 - `displayWindow()`: see "Common mistakes".
 
 `swapBuffers()` does nothing while the secondary is away, so the write buffer then also holds what
@@ -91,7 +95,7 @@ I1 holds only while the secondary is resident and has not been reseeded since th
 refresh. The display can say whether it holds: `secondaryHoldsFrameOnScreen()` is true only while
 `frameBufferActive` holds the frame a display left on the glass, and false after a lend comes back, a
 realloc, a window update, a canvas push, a one-pass mask or an inversion (the facade's private
-`_activeMatchesGlass`). The X4's build-through asks it before seeding RED
+`_activeHoldsDisplayed`). The X4's build-through asks it before seeding RED
 (`BuildThroughGate::seedsRed()`), and `beginOnePassMask()` checks the same flag. The overlay paths
 below do not ask it yet.
 
@@ -108,12 +112,18 @@ below do not ask it yet.
 
 ### Who relies on I1
 
-- Every `syncWriteBufferFromDisplayed()` caller, including `BaseTheme::drawPopup()` and
-  `drawBusyIndicator()` with `overlayDisplayedFrame=true`. `syncWriteBufferFromActive()` underneath is
-  gated on `frameBufferActive` and silently does nothing while the secondary is away.
-- `ActivityManager::dispatchLightPanelGesture()` and the screenshot path in `main.cpp`: sync, then
-  `prepareFramebufferForCapture()`, which lets the reader re-render the current page when the write
-  buffer holds a pre-render.
+- Every draw over the panel. `BaseTheme::drawPopup()` and `drawBusyIndicator()` with `overlayDisplayedFrame=true`,
+  the light drawer's later passes and the reader's live bars take the display's copy through
+  `restoreDisplayedFrame()`, which copies only a frame the display tracks as the one on the panel and otherwise
+  changes nothing and says so. `syncWriteBufferFromDisplayed()` copies the secondary whether or not it is that
+  frame, and silently does nothing while the secondary is away; the screens' own borrow preambles still use it.
+- `ActivityManager::ensureWriteBufferShowsPanel()`, for the light-drawer gesture, the busy indicator's skip, a toggle
+  notice, a screenshot, the forced refresh and the radio's lend: the screen's `redrawVisibleFrame()` first (the
+  reader gives up a pre-render the copy overwrote, or draws its page again where the display does not know the frame
+  and a pre-render was staged), then the display's copy. False when neither could.
+- `SleepActivity::renderOverlaySleepScreen()` and `renderLastScreenSleepScreen()`: they draw onto
+  whatever the write buffer holds.
+- `saveSleepFrameBuffer()` in `main.cpp`: saves `getFrameBuffer()` after the sleep screen's refresh.
 
 ---
 
@@ -124,25 +134,38 @@ below do not ask it yet.
 - **Baseline:** DTM1. After a FAST, HALF or one-pass refresh the controller has already put the frame
   there; `displayFinish()` rewrites it from `fb` only after a full sync (#860). `prev` is ignored.
 - **FAST:** `_fast` bank, differential against DTM1.
-- **HALF:** `_half` bank, WW==BW and WB==BB: every pixel is driven toward its target regardless of
-  DTM1. One short pass, not an inverting clear.
+- **HALF:** `_half_diff` bank: the `_half` drive (WW==BW and WB==BB: every pixel is driven toward its target
+  regardless of DTM1), then 10 more frames for the pixels DTM1 says change. One short pass, not an inverting clear.
+  The extra frames took the Library's dark covers, left on Home after Back as outlines, from -3 of 255 to 0, at
+  128 ms per HALF (685 to 813 ms; jpirnay/freeink-sdk#39, 2026-12-13). The recovery target after a direct gray
+  pass and `scrubToWhite()` keep `_half`: DTM1 does not hold the glass's frame there.
 - **FULL:** DTM1 ← white, `_full` bank, long timing. FULL also runs for any request while
   `_redRamSynced` is false, a resync is pending or boot full-syncs remain.
+- **Full sync (resync):** `_full`, then `_normal` passes and a `_fast` settle: 2177-2198 ms for a `displayBuffer()`
+  HALF on the X3, against 686-709 ms for the plain `_half` (waveform 432-461 ms; 2026-12-02).
+  - The driver runs one on its own for the first refresh after `begin()`, with one `_normal` pass. The light-mode wake
+    paint (`triggerDisplay()`) gets it that way.
+  - The firmware arms one (`HalDisplay::armSettleFor`, `HalfSettlePlan`) for a requested sync
+    (`GfxRenderer::requestPanelSync()`: sleep screens, Screen Repair) and for a HALF through `displayBuffer()` /
+    `refreshDisplay()` that is the first refresh since `begin()` (the boot splash, a Dark Mode wake), keeping its pass.
+    `setInverted()` arms one for the first frame in the new polarity.
+  - Every other HALF is `_half_diff`, whichever entry point ships it.
 - **Grayscale overlay** (reader AA): LSB → DTM1, MSB → DTM2, `gc` nudge bank.
 - **Grayscale absolute** (sleep cover, BMP viewer): `beginGrayscale(Absolute)` first pushes a real B/W
   base through `displayGrayscaleBase()`; the planes then go out under a bank that leaves WW and BB
   idle. It can add greys to a base; it cannot remove what the base left.
 - **`displayGrayscaleBase()`:** takes a clean base (a real `display()` in the fallback mode, then the
   `_aa_pre_bw_mid` settle) when `cleanBaseNeeded`; otherwise the gentle `_aa_pre_bw_mid` differential
-  against DTM1.
-- **`_grayOnGlass`:** set by every gray waveform; cleared only by `_full`, `_half` or
+  against DTM1. Before that differential it scrubs to white (`X3_GRAYBASE_scrub`) when `_grayOnGlass` is set,
+  and always for an absolute pass (the sleep cover, the BMP viewer), whatever screen it follows.
+- **`_grayOnGlass`:** set by every gray waveform; cleared only by `_full`, `_half`, `_half_diff` or
   `grayscaleRevert()`, never by a RAM restore; part of `cleanBaseNeeded`. It keeps a sleep cover after
   AA pages from diffing against greys that are still on the glass.
 - **`cleanupGrayscaleBuffers(bw)`:** DTM1 = DTM2 = `bw`, `_redRamSynced = true`. With `nullptr`:
   `_redRamSynced = false`, so the next push is FULL.
 
 `_redRamSynced` is false only between `displayGray()` and the cleanup that follows it. In normal
-reading every turn is `_fast`, every periodic scrub is `_half`, and `_full` does not run.
+reading every turn is `_fast`, every periodic scrub is `_half_diff`, and `_full` does not run.
 
 ### UC8279d (X3, newer units)
 
@@ -158,11 +181,15 @@ reading every turn is `_fast`, every periodic scrub is `_half`, and `_full` does
 
 ### SSD1677 (X4, X4 Pro)
 
-- **Baseline:** RED RAM, managed by the host. FAST writes BW ← `fb` and RED ← `prev`, or keeps RED
-  when `prev` is null. HALF and FULL bypass RED (`CTRL1_BYPASS_RED`) and write both planes: absolute.
-- **After a blocking refresh with `prev == nullptr`** the driver rewrites BW and RED from `fb`. The
-  async path (`displayStart()`) skips that resync: with `prev == nullptr`, RED keeps what it held until
-  something rewrites it.
+- **Baseline:** RED RAM. FAST writes BW ← `fb` and RED ← `prev`, or keeps RED when `prev` is null. HALF and
+  FULL bypass RED (`CTRL1_BYPASS_RED`) and write both planes: absolute.
+- **With RAM ping-pong on** (read back at `begin()`, the X4 only) the controller swaps the planes after every
+  FAST, so RED holds the frame on the glass without the host: the driver states `OldPlaneKept`, the facade hands
+  it no `prev` while `oldPlaneCurrent()`, and `fastRefreshNeedsHostFrame()` is false, as on the X3. Record:
+  `docs/design/x4-ram-ping-pong.md`.
+- **After a blocking refresh with `prev == nullptr`** the driver rewrites BW and RED from `fb`, except on a
+  kept plane, where the controller already holds the frame. The async path (`displayStart()`) skips that resync:
+  with `prev == nullptr`, RED keeps what it held until something rewrites it.
 - **`seedPreviousFrame()`** writes RED with no refresh. It is what `syncRedRamFromFrameBuffer()` reaches.
 - **Grayscale overlay:** LSB → BW RAM, MSB → RED RAM, custom LUT. `_inGrayscaleMode` then turns the
   next FAST into HALF unless the cleanup ran.
@@ -281,6 +308,47 @@ heap, `SleepActivity` (cover and custom screens), and the reader's blocking sect
 can be lent or a Background-C build failed. The full list, with the reasons, is in
 [memory-allocation-strategy.md](memory-allocation-strategy.md) §9.1.
 
+### The standing lend
+
+A borrow lasts for one piece of work. A standing lend (`HalDisplay::lendSecondaryBufferStanding()`, the rules in
+`lib/hal/StandingLend.h`) lasts until something else needs the block. Its holder keeps a heap of its own in the block
+and gives it a callback that stops what lives there and ends the lend. The C3's Bluetooth LE radio holds one while a
+book or the Bluetooth Remote screen is open (`src/BleRadio.cpp`, step 7 of
+[future_work/ble-keyboards.md](future_work/ble-keyboards.md)).
+
+- **Borrowers that can do without the block are left alone.** `borrowSecondaryBuffer()` returns nullptr while the lend
+  stands, as it does while any lend is out. That covers Background-B's look-ahead page and a render's `ScratchLend`
+  scratch, which falls back to the heap.
+- **Code that cannot do without it asks first,** with `reclaimSecondaryBuffer()`, which calls the holder's callback.
+  `releaseSecondaryBuffer()` and `reallocSecondaryBuffer()` ask on their own. The reader asks when a section is to be
+  built, before it chooses how (Background-C needs the buffer home; without it the X3 built the chapter blocking), and
+  `compileSectionCache()` again for the builds that come another way. First-open indexing in `ReaderActivity`, the
+  Wi-Fi memory trim and `SleepActivity` ask before they check `hasSecondaryBuffer()`. The build, Background-C, the
+  release and the realloc are where the X3 experiment (E3 in the plan) had its radio step aside; in its soak every
+  build got the block. The indexing, the trim and the sleep screen need it for the same reason and were not part of
+  that soak.
+- **`returnSecondaryBuffer()` never ends a standing lend.** It returns false and logs. The block is the holder's heap
+  until its callback has stopped what lives there; handing it to the display early would let the next frame overwrite
+  a live heap. That was the hazard in `trimMemoryForNetworkSession()`, which returns any lent block before it trims.
+- **The callback runs on the task that needs the block,** the render task or the loop task, outside the display's bus
+  lock. It must not wait for that task, and it calls `endStandingLend()` before it returns. When it keeps the block (its
+  stop failed), `reclaimSecondaryBuffer()` returns false, a release or realloc fails, and the block is not touched.
+- **The holder treats the lend as a borrow** around it: put the frame on the panel in the write buffer with
+  `activityManager.ensureWriteBufferShowsPanel()` (under the render lock, as the screenshot does), and see to RED and
+  single-buffer FAST as in Scenario 1 below. The routine asks the reader first: its next page is pre-rendered into
+  the write buffer, the display's copy overwrites it, and a pre-render still marked ready is what the next forward
+  turn would show, the page already on screen. A lend taken from outside the reader (the radio, `CMD:LEND`)
+  cannot clear that mark itself; the reader's hook drops it, and draws its page again where the copy is not there.
+- **And when it ends the lend for its own reasons,** the hook again first. The display seeds the returned block from
+  the write buffer, and the reader pre-renders its next page there while the block is away, so the block would come
+  home holding that page as the frame on the panel: with the radio on, Quick Resume saved the next page as the wake's
+  frame (the sleep stops the radio before it draws). A reclaim needs no hook: its caller takes the block next and sees
+  to its own frames (`PoolHome` in `src/BleRadio.cpp`).
+- **Not on the boards that keep their secondary** (`HalCapabilities::keepsSecondaryBuffer()`): the call returns
+  nullptr there. Those boards have PSRAM for such a heap, and their borrow lends the arena.
+
+`CMD:LEND` in the serial test API holds a standing lend to try this ([serial-test-api.md](serial-test-api.md)).
+
 ### Scenario 1 — a temporary lend while the screen stays live
 
 1. Hold the render lock.
@@ -292,13 +360,37 @@ can be lent or a Background-C build failed. The full list, with the reasons, is 
 5. If FAST refreshes will happen during the window, call `setSingleBufferFastDiff(true)`. Without it
    every FAST on a non-X3 board becomes HALF.
 6. Do the work. B/W refreshes work; anti-aliasing does not (the reader turns AA off while
-   `hasSecondaryBuffer()` is false).
+   `hasSecondaryBuffer()` is false). Each FAST leaves its frame in RED for the next one: a blocking one
+   when it returns, a deferred one (`triggerDisplay()`) at `completeDisplay()`, from the write buffer, so
+   draw nothing into it until then. Before freeink-sdk 334b512 the deferred one left RED alone and the
+   next FAST diffed against the frame before, which stacked a build-through's pages on the X4 (#1067).
 7. Return (or realloc), then `setSingleBufferFastDiff(false)`. No reseed is needed: the return arms a
    one-shot (`_redBaselineAuthoritative`), so the next full-frame FAST diffs against the RED plane the
-   SSD1677 kept rather than against the unproven seed.
+   SSD1677 kept rather than against the unproven seed. A gray pass between the return and that FAST
+   breaks this: its cleanup (`cleanupGrayscaleWithPreviousBuffer()`) writes the secondary, now the
+   write buffer's copy, into RED. After a refresh with the secondary in place the write buffer holds the
+   frame from two refreshes ago, so a lend before a page's deferred gray pass needs the frame on
+   screen in the write buffer even though it draws nothing: on the X4 the page a chapter build left on
+   screen otherwise took the Indexing popup over the page before into RED, and the next page went out
+   over both (#1067). That lend is a `ScratchLend` that keeps the page on glass (below).
 
-Background-B seeds nothing and opts into nothing: no refresh happens while it holds the block, because
-every render takes the block back first (`recoverSecondaryBufferIfNeeded()`).
+`ScratchLend` (`lib/GfxRenderer/ScratchLend.h`) does steps 2 to 4 and 7 for a lend whose block is
+scratch, and says what the host keeps meanwhile (`HalDisplay::lendScratch`, freeink-sdk #27):
+
+- `Keeps::PageStaysOnGlass`: the frame on screen stays and nothing draws until the return. Where the
+  secondary holds that frame, the display lends the older buffer and keeps the frame on screen as the
+  framebuffer, so the return seeds the secondary with it: no copy. `getFrameBuffer()` moves, and
+  `GfxRenderer` follows.
+- `Keeps::FrameBeingDrawn`: the write buffer holds a frame being drawn or a pre-render, and keeps it.
+
+Either way the display writes the frame on screen into RED first, where a FAST reads RED and RED does
+not hold that frame (`oldPlaneCurrent()`, never with RAM ping-pong on): the caller seeds nothing. Step 5
+is still the caller's.
+
+Background-B's borrow seeds RED while the secondary still holds the frame on screen
+(`BuildThroughGate::seedsRed`), and every render takes the block back first
+(`recoverSecondaryBufferIfNeeded()`), except in a build-through (`BG_BUILD_THROUGH_PAGES`): there B keeps
+the block, single-buffer FAST is on, and the reader's pages run as in step 6.
 
 ### Scenario 2 — releasing both buffers before a reboot
 
@@ -310,7 +402,14 @@ the secondary is lent, which is why `trimMemoryForNetworkSession()` returns a le
 reader's pre-reboot image warm pass.
 
 Deep sleep: `SleepActivity` releases the secondary for cover and custom screens and never reallocs;
-waking resets the chip.
+waking resets the chip. Quick Resume saves `getFrameBuffer()` to the SD card after the sleep screen
+(`saveSleepFrameBuffer()`). Any other sleep screen, sleeping from the reader, saves the page on the glass before
+the sleep screen draws (`saveWakePage()`: synced from the secondary while `secondaryHoldsFrameOnScreen()`, where
+`HalDisplay::cardReadableDuringRefresh()`). On wake `loadSleepFrameBuffer()` loads either
+and pushes it with HALF, started without waiting where the card can be read meanwhile: the book opens during the
+waveform, and the reader's first refresh finishes it. That refresh is a FAST over the page on every board: the wake's
+HALF pays the refresh debt off, so the reader's first frame owes no clean although it follows an activity change
+([activity-manager.md](activity-manager.md), "Refresh hygiene").
 
 ### Code patterns
 
@@ -359,6 +458,7 @@ renderer.releaseFrameBuffers();  // no display call until the reboot
 |---|---|
 | Secondary resident | FAST |
 | Away, opt-in off, X3 | FAST (the baseline is in DTM1) |
+| Away, X4 SSD1677 with RAM ping-pong on, RED current | FAST (the controller keeps RED) |
 | Away, opt-in off, any other board | **HALF** |
 | Away, `setSingleBufferFastDiff(true)` | FAST, diffing against what the controller kept |
 
@@ -378,11 +478,13 @@ On `FreeInkDisplay`, forwarded by `HalDisplay` and `GfxRenderer` unless noted.
 | Method | Notes |
 |---|---|
 | `borrowSecondaryBuffer(size_t*)` / `returnSecondaryBuffer()` | Lend the block without freeing it. Return cannot fail. |
+| `lendSecondaryBufferStanding(size_t*, reclaim)` / `endStandingLend()` / `reclaimSecondaryBuffer()` / `standingLendHeld()` (`HalDisplay`, `GfxRenderer`) | The standing lend above. `returnSecondaryBuffer()` refuses while one is out. |
 | `releaseSecondaryBuffer()` / `reallocSecondaryBuffer()` | Free and reallocate. Realloc returns false on OOM. `HalDisplay`'s release copies the displayed frame into the write buffer first and logs a double release. |
 | `hasSecondaryBuffer()` | `frameBufferActive != nullptr`. False both when lent and when released, and on an S3 while its PSRAM block is lent. |
 | `keepsPreviousFrame()` (`HalDisplay`, `GfxRenderer`) | The display still holds its previous frame: true during an S3 PSRAM-block lend, where `hasSecondaryBuffer()` is false. |
 | `secondaryHoldsFrameOnScreen()` | The secondary holds the frame on the glass (I1 above). False after a return, a realloc, a window, a canvas push, a mask or an inversion. |
-| `syncWriteBufferFromDisplayed()` (`GfxRenderer`) | Copy the secondary into the write buffer (`syncWriteBufferFromActive()`). No-op while the secondary is away. |
+| `syncWriteBufferFromDisplayed()` (`GfxRenderer`) | Copy the secondary into the write buffer (`syncWriteBufferFromActive()`), whether or not it holds the frame on the panel. No-op while the secondary is away. |
+| `restoreDisplayedFrame()` (`HalDisplay`, `GfxRenderer`) | Copy the frame on the panel into the write buffer and return true, only where the display tracks which frame that is (`displayedFrame()`). Otherwise nothing, and false. For draws over the panel; screens go through `ActivityManager::ensureWriteBufferShowsPanel()`. |
 | `syncRedRamFromFrameBuffer()` | Seed the SSD1677's RED from the displayed frame. No-op on the X3 and on drivers without `seedPreviousFrame()`. |
 | `setSingleBufferFastDiff(bool)` | Keep FAST while the secondary is away. |
 | `cleanupGrayscaleWithPreviousBuffer()` | Tail of every plane pass: hands the driver `frameBufferActive` as the baseline and copies it back into the write buffer. With the secondary away the driver is told there is no baseline. |

@@ -8,6 +8,7 @@
 #include <XteinkDetect.h>  // applyXteinkDisplayController() — see begin()
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 
 #include <atomic>
@@ -91,26 +92,7 @@ HalDisplay::HalDisplay()
 
 HalDisplay::~HalDisplay() {}
 
-void HalDisplay::begin(bool seamless) {
-  const BoardConfig::BoardProfile& profile = BoardConfig::ACTIVE;
-  const BoardConfig::DisplayPins& pins = profile.display;
-  LOG_DBG("DISP",
-          "Profile=%s controller=%s framebuffer=%ux%u SPI=%luHz (0=driver default) pins SCLK=%d MOSI=%d CS=%d DC=%d "
-          "RST=%d BUSY=%d mirror=%d/%d",
-          profile.name, displayControllerName(profile.displayController), profile.displayWidth, profile.displayHeight,
-          static_cast<unsigned long>(profile.displaySpiHz), pins.sclk, pins.mosi, pins.cs, pins.dc, pins.rst, pins.busy,
-          profile.orientation.mirrorX, profile.orientation.mirrorY);
-  LOG_DBG("DISP",
-          "Touch profile: controller=%u SDA=%d SCL=%d addr=0x%02X IRQ=%d reset/power=%d; env capability=%d bus=%u "
-          "SDA=%d SCL=%d addr=0x%02X",
-          static_cast<unsigned>(profile.touch.controller), profile.touch.sda, profile.touch.scl,
-          profile.touch.i2cAddress, profile.touch.irq, profile.touch.reset, FREEINK_CAP_TEMP_HUMIDITY,
-          profile.sensors.i2cBus, profile.sensors.i2cSda, profile.sensors.i2cScl, profile.sensors.tempHumidityAddr);
-  if (profile.board == BoardConfig::Board::MurphyM3) {
-    LOG_DBG("DISP", "Murphy M3 geometry map: framebuffer=%ux%u, UC8253 controller RAM=240x416, 90-degree rotation",
-            profile.displayWidth, profile.displayHeight);
-  }
-
+void HalDisplay::startPanel() {
 #if !FREEINK_MCU_C3
   // Resolve which panel controller this unit actually carries, before
   // einkDisplay.begin() picks a driver from it.
@@ -148,22 +130,76 @@ void HalDisplay::begin(bool seamless) {
     einkDisplay.setDisplayX3();
   }
 
+  HalSpiBus::Lock spiLock;
+  einkDisplay.begin();
+}
+
+void HalDisplay::startBesideCard() {
+  if constexpr (HalCapabilities::panelStartsBesideCard()) {
+    static StaticSemaphore_t storage;
+    startedBesideCard = xSemaphoreCreateBinaryStatic(&storage);
+    const auto start = [](void* self) {
+      auto* const display = static_cast<HalDisplay*>(self);
+      display->startPanel();
+      LOG_DBG("DISP", "Panel started beside the card, %u bytes of stack left",
+              static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+      xSemaphoreGive(display->startedBesideCard);
+      vTaskDelete(nullptr);
+    };
+    // Core 0: setup() runs on core 1, and nothing else is up yet.
+    if (xTaskCreatePinnedToCore(start, "panelstart", 8192, this, 1, nullptr, 0) != pdPASS) {
+      LOG_ERR("DISP", "No task to start the panel beside the card");
+      startedBesideCard = nullptr;
+    }
+  }
+}
+
+void HalDisplay::begin(bool seamless) {
+  const bool started = startedBesideCard != nullptr;
+  if (started) {
+    xSemaphoreTake(startedBesideCard, portMAX_DELAY);
+    startedBesideCard = nullptr;
+  }
+  const BoardConfig::BoardProfile& profile = BoardConfig::ACTIVE;
+  const BoardConfig::DisplayPins& pins = profile.display;
+  LOG_DBG("DISP",
+          "Profile=%s controller=%s framebuffer=%ux%u SPI=%luHz (0=driver default) pins SCLK=%d MOSI=%d CS=%d DC=%d "
+          "RST=%d BUSY=%d mirror=%d/%d",
+          profile.name, displayControllerName(profile.displayController), profile.displayWidth, profile.displayHeight,
+          static_cast<unsigned long>(profile.displaySpiHz), pins.sclk, pins.mosi, pins.cs, pins.dc, pins.rst, pins.busy,
+          profile.orientation.mirrorX, profile.orientation.mirrorY);
+  LOG_DBG("DISP",
+          "Touch profile: controller=%u SDA=%d SCL=%d addr=0x%02X IRQ=%d reset/power=%d; env capability=%d bus=%u "
+          "SDA=%d SCL=%d addr=0x%02X",
+          static_cast<unsigned>(profile.touch.controller), profile.touch.sda, profile.touch.scl,
+          profile.touch.i2cAddress, profile.touch.irq, profile.touch.reset, FREEINK_CAP_TEMP_HUMIDITY,
+          profile.sensors.i2cBus, profile.sensors.i2cSda, profile.sensors.i2cScl, profile.sensors.tempHumidityAddr);
+  if (profile.board == BoardConfig::Board::MurphyM3) {
+    LOG_DBG("DISP", "Murphy M3 geometry map: framebuffer=%ux%u, UC8253 controller RAM=240x416, 90-degree rotation",
+            profile.displayWidth, profile.displayHeight);
+  }
+
   // Drop the CPU clock while the render task sleeps out a waveform (any BUSY
   // wait that proves long — the SDK's bus fires the hooks around the ISR sleep
   // or the poll loop) and restore it before the post-waveform SPI work. Policy
   // (WiFi / lock / idle low-power guards) lives in HalPowerManager; the driver
   // just brackets the wait.
+  // A start beside the card runs without them: setup() is at work on the other core.
   einkDisplay.setBusyWaitHooks([] { powerManager.enterWaveformWait(); }, [] { powerManager.exitWaveformWait(); });
 
-  {
-    HalSpiBus::Lock spiLock;
-    einkDisplay.begin();
-  }
+  if (!started) startPanel();
   LOG_DBG("DISP", "Runtime framebuffer=%ux%u stride=%u bytes buffer=%lu bytes", einkDisplay.getDisplayWidth(),
           einkDisplay.getDisplayHeight(), einkDisplay.getDisplayWidthBytes(),
           static_cast<unsigned long>(einkDisplay.getBufferSize()));
   LOG_DBG("DISP", "Controller after init=%s variant=0x%02X", displayControllerName(profile.displayController),
           profile.displayControllerVariant);
+  // Which frame a FAST diffs against decides how the reader builds and refreshes (fastRefreshNeedsHostFrame()): one the
+  // host keeps (an X4's RED, loaded from the secondary) or one the controller keeps (the X3's DTM1, an X4's RED with
+  // RAM ping-pong on). A field log has to say which one this unit ran. Why, on an X4, is the SSD1677's own line just
+  // before (`display options ...: RAM ping-pong on in OTP`, or unreadable, or set); other controllers have no such bit,
+  // and naming its state there read as if it mattered (an X3 logged "the controller's own (RAM ping-pong off)").
+  LOG_INF("DISP", "FAST baseline: %s",
+          einkDisplay.fastRefreshNeedsHostFrame() ? "the host's frame" : "the controller's own");
 
   panelSeqAtBegin = panelSeq.load(std::memory_order_relaxed);
 
@@ -347,6 +383,11 @@ void HalDisplay::deepSleep() {
 }
 
 void HalDisplay::beginPanelPowerOn() {
+  // The SDK skips the power-on while a refresh is pending, but it decides that under the bus lock, which the render
+  // task holds while it waits that refresh out (completeDisplay). Asked first, so a turn pressed during a waveform does
+  // not park the loop task there: 550 ms a rapid turn on the EEGO A4 (2026-12-12). A stale answer costs no more than
+  // the wait it saves, or a power-on the turn's own refresh does anyway.
+  if (einkDisplay.isRefreshPending()) return;
   HalSpiBus::Lock spiLock;
   einkDisplay.beginPowerOn();
 }
@@ -354,6 +395,8 @@ void HalDisplay::beginPanelPowerOn() {
 uint8_t* HalDisplay::getFrameBuffer() const { return einkDisplay.getFrameBuffer(); }
 
 void HalDisplay::syncWriteBufferFromActive() const { einkDisplay.syncWriteBufferFromActive(); }
+
+bool HalDisplay::restoreDisplayedFrame() const { return einkDisplay.restoreDisplayedFrame(); }
 
 void HalDisplay::releaseBuffers() {
   // GfxRenderer drops its own pointer either way, so nothing paints until the reboot.
@@ -379,6 +422,11 @@ static const char* redSyncedLabel(const bool hasRed, const bool synced) {
 namespace {
 // The holder of a standing lend, if one is out (lendSecondaryBufferStanding).
 StandingLend standingLend;
+// The framebuffer lend out (lendScratch) kept the frame on the glass, and framesShipped() when it began. A refused
+// displayed-frame word is the caller's mistake only for such a lend with nothing shipped since: the framebuffer was
+// then that frame, and drawn into while lent. Any other refusal has nothing to vouch for the word.
+bool scratchLendKeptFrame = false;
+uint32_t scratchLendFrames = 0;
 }  // namespace
 
 bool HalDisplay::releaseSecondaryBuffer() {
@@ -505,7 +553,10 @@ uint8_t* HalDisplay::borrowSecondaryBuffer(size_t* size) {
 uint8_t* HalDisplay::lendScratch(const LendKeeps keeps, size_t* size) {
   if (lendsPsramArena()) return borrowSecondaryBuffer(size);  // moves no frame, whatever the host keeps
   HalSpiBus::Lock spiLock;  // may seed the previous-frame plane, and moves the buffers, as borrowSecondaryBuffer()
+  const bool frameKnown = einkDisplay.displayedFrame() != nullptr;
   uint8_t* buf = einkDisplay.lendScratch(keeps, size);
+  scratchLendKeptFrame = buf && keeps == LendKeeps::DisplayedFrame && frameKnown;
+  scratchLendFrames = framesShipped();
   LOG_INF("FBUF", "lendScratch(%s) -> %d (size=%lu redSynced=%s)",
           keeps == LendKeeps::DisplayedFrame ? "displayed" : "write", buf ? 1 : 0,
           static_cast<unsigned long>(buf && size ? *size : 0),
@@ -523,10 +574,17 @@ bool HalDisplay::endScratchLend(const WriteBufferHolds holds) {
   const bool ok = einkDisplay.endScratchLend(holds);
   const bool tracked = einkDisplay.displayedFrame() != nullptr;
   if (ok && holds == WriteBufferHolds::DisplayedFrame && !tracked) {
-    // The caller said nothing was drawn, and the facade knew otherwise: a draw it cannot see, or a refresh while lent
-    // that left the glass beside the framebuffer. The next FAST takes the plane; the caller's word is the bug.
-    LOG_ERR("FBUF", "endScratchLend: the write buffer is not the frame on the glass; returned as unknown");
+    if (scratchLendKeptFrame && framesShipped() == scratchLendFrames) {
+      // The lend kept the frame on the glass as the framebuffer and nothing went out since, yet the facade refused the
+      // word: drawn into while lent (the digest of FREEINK_CHECK_LEND_STATEMENTS). The caller's word is the bug.
+      LOG_ERR("FBUF", "endScratchLend: the framebuffer was drawn into while lent; returned as unknown");
+    } else {
+      // A lend that began without the frame on the glass, or a gray pass since: nothing vouches for the word, and the
+      // next FAST takes the plane or runs as a HALF. Expected, not a fault.
+      LOG_INF("FBUF", "endScratchLend: nothing vouches for the frame on the glass; returned as unknown");
+    }
   }
+  scratchLendKeptFrame = false;
   LOG_INF("FBUF", "endScratchLend -> %d (tracked=%d)", ok ? 1 : 0, tracked ? 1 : 0);
   return ok;
 }
@@ -646,9 +704,12 @@ void HalDisplay::triggerDisplayAsync(RefreshMode mode, bool turnOffScreen) {
 
 bool HalDisplay::supportsAsyncRefresh() const { return einkDisplay.supportsAsyncRefresh(); }
 
+bool HalDisplay::panelRefreshesAsync() const { return einkDisplay.panelSupportsAsyncRefresh(); }
+
 bool HalDisplay::keepsDeferredGrayPass() const {
   const char* const controller = einkDisplay.getControllerName();
-  return controller != nullptr && (strcmp(controller, "SSD2677") == 0 || strcmp(controller, "UC8253") == 0);
+  return controller != nullptr && (strcmp(controller, "SSD2677") == 0 || strcmp(controller, "UC8253") == 0 ||
+                                   strcmp(controller, "UC8279C") == 0);
 }
 
 void HalDisplay::finishDisplayAsync() {
@@ -696,6 +757,13 @@ void HalDisplay::cleanupGrayscaleBuffers(const uint8_t* bwBuffer) {
 
 void HalDisplay::cleanupGrayscaleWithPreviousBuffer() {
   HalSpiBus::Lock spiLock;
+  // The cleanup restores the frame on the glass where the display knows it, and otherwise leaves the driver to resync
+  // on its next push: a HALF on the X4's next turn. The one sign on a device that a lend lost the frame before a gray
+  // pass.
+  if (einkDisplay.displayedFrame() == nullptr) {
+    LOG_INF("FBUF", "gray cleanup without the frame on the glass (hasSecondary=%d): the next push resyncs",
+            einkDisplay.hasSecondaryBuffer() ? 1 : 0);
+  }
   einkDisplay.cleanupGrayscaleWithPreviousBuffer();
 }
 

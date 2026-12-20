@@ -547,6 +547,11 @@ class GfxRenderer {
   // write buffer up: it is still two refreshes old until the next full render.
   // Call this BEFORE borrowSecondaryBuffer() when the next draw may be an overlay.
   void syncWriteBufferFromDisplayed() const { display.syncWriteBufferFromActive(); }
+  // The form of it that knows: the frame on the panel into the write buffer and true, or, where the display does not
+  // know which frame that is, nothing and false. For a draw over what is shown (a popup, the light drawer, a
+  // screenshot). Screens go through ActivityManager::ensureWriteBufferShowsPanel(), which lets the screen redraw
+  // itself first. See HalDisplay::restoreDisplayedFrame.
+  bool restoreDisplayedFrame() const { return display.restoreDisplayedFrame(); }
   // The next displayBuffer() runs the X3's full sync instead of its plain mode; no-op on other panels. For screens
   // that stay up for hours and must start from a fully driven panel: sleep screens and Screen Repair. Call it
   // directly before that displayBuffer(), which consumes the request.
@@ -1029,7 +1034,7 @@ class GfxRenderer {
   // pointer afterwards for the same reason triggerDisplay() does: the display
   // swaps buffers, and every later draw must target the new write buffer.
   void displayGrayscaleFrame(HalDisplay::RefreshMode mode) const;
-  // One-pass text composed in the frame buffers (the X3, the X4): see HalDisplay::beginOnePassMask(). While the
+  // One-pass text composed in the frame buffers: see HalDisplay::beginOnePassMask(). While the
   // mask is out, drawing lands in it; displayOnePassFrame() puts the page and its gray up in one refresh,
   // deferred like triggerDisplay(), so the caller owes completeDisplay().
   bool composesOnePassText() const { return display.composesOnePassText(); }

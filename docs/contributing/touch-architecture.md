@@ -115,8 +115,9 @@ One loop tick handles touch in this order:
 1. `main.cpp`: `GestureEventManager::consumeAction()`. A bound gesture runs through the same
    `runAction()` as buttons and suppresses the contact.
 2. The activity's own `loop()`: reader page turns, FreeInkUI routing, screen-specific hit tests.
-3. `ActivityManager::loop()`, on touch builds only: `dispatchLightPanelGesture()`,
-   `dispatchListSwipe()`, `dispatchListTap()`, `dispatchHintStripTap()`.
+3. `ActivityManager::loop()`, on touch builds only: `dispatchLightPanelGesture()` (top-edge swipe down opens `FrontlightPanelActivity`; inside it, an upward swipe outside a slider drag dismisses the panel),
+   `dispatchEdgeSwipeBack()` (a left-edge inward swipe is Back, where `Activity::backsOutOnEdgeSwipe()`
+   allows it), `dispatchListSwipe()`, `dispatchListTap()`, `dispatchHintStripTap()`.
 
 The dispatchers in step 3 are fallbacks: a screen that handles a tap itself claims it first.
 
@@ -137,14 +138,20 @@ input side matches against that record:
 |---|---|---|
 | `ButtonHintStrip` | the four bottom hints and the two side hints | a raw button index |
 | `ListTouchBand` | a contiguous run of full-width rows, heights may differ | an item index |
-| `TapTargets` | arbitrary rectangles: Home covers, Home menu, links on the reader page | a value |
+| `TapTargets` | arbitrary rectangles: Home covers, Home menu, links on the reader page, the Exit button of the connection screens | a value |
 
 Recorders are written on the render task and read on the loop task, so they publish without
-tearing. All of them are cleared at the start of every render pass, so they describe exactly the
-last frame; a screen can stop drawing its list without changing activity. The exception is
-`TapTargets::readerLinks()`: the reader has passes that draw without displaying (the pre-render),
-so its links are cleared on activity transitions and republished by every path that puts a page on
-screen.
+tearing. All of them are cleared on every activity transition. The list band and the Home covers
+and menu are also cleared at the start of every render pass, so they describe exactly the last
+frame; a screen can stop drawing its list without changing activity. The others are not:
+
+- `TapTargets::readerLinks()`: the reader has passes that draw without displaying (the
+  pre-render), so its links are republished by every path that puts a page on screen.
+- `TapTargets::screenActions()`, the Exit button of the connection screens
+  (`components/TouchExitButton.h`): File Transfer paints its screen once and then releases the
+  frame buffer, so its later passes draw nothing and the button has to outlive them. A screen that
+  stops offering the button calls `TouchExitButton::forget()`.
+- The button hint strips, which a screen records again whenever it draws them.
 
 **Their own hit test**, for shapes too large or too regular to record: the file browser's cover
 grid (`CoverGridLayout::hitTest()`), sliders (`SliderGeometry`) and the dictionary word selector.
@@ -166,7 +173,9 @@ The other host suites for this layer are `test/touch_transform`, `test/tap_zones
 The reading page has no widgets, so readers read touch directly through the helpers in
 `ReaderUtils.h`: `detectTouchPageTurn()` (outer-third taps, or horizontal swipes, per
 `touchReaderControls`) and `isTouchMenuGesture()` (a centre tap or the menu edge swipe), which
-opens the reader's menu or, in the readers without one, their own navigation. The menu edge is
+opens the **Reader Bars** (`ReaderBarsController` in `EpubReaderActivity::openReaderBars()`, where
+tapping another tab switches tabs in place and tapping the page while the **Layout** sheet is folded
+restores the full bars) or, in readers without reader bars, their own navigation. The menu edge is
 the bottom edge on a board with a light and the top edge otherwise (`wasMenuGesture()`). In the EPUB
 reader a tap on a link (footnote marker or cross-reference) is tested first, because a marker can
 sit inside a page-turn zone; a note's marker opens the footnote sheet, which the reader draws over its page as it does the reader bars, and any other link is followed
@@ -227,23 +236,24 @@ cannot drift apart.
 
 ### Ordering
 
-- `BUTTON_ACTION` is positional. `SettingsList` builds each option list by position (index *i* is
-  value *i*), and stored settings hold the value. Board-gated actions (the light block, then the
-  warm/cool pair, a strict subset of it) stay at the end of the enum in narrowing order, so
-  dropping them on a board without the hardware renumbers nothing. `buildSettingsList()` asserts
-  the list length against `BUTTON_ACTION_COUNT`, because the failure is a silent shift of every
-  stored mapping, not a crash.
-- A new unconditional action goes above the gated block, which shifts the gated values by one.
-  Stored gesture mappings are then reset with a `GESTURE_DEFAULTS_VERSION` bump (version 2 was
-  exactly this); button mappings have no such stamp.
-- A default must not name a board-gated action unless `CrossPointSettings::dropUnsupportedActions()`
-  cleans up after it. `main.cpp` calls it right after `Frontlight.begin()`, which also rescues an
-  SD card moved from a board with a light to one without.
+- `BUTTON_ACTION` values are not positions. `src/ButtonActionOptions.h` lists every action with its label and what
+  the board needs for it (a light, a warm channel); each button and gesture row offers what the board can do and
+  stores the action itself (`SettingInfo::withOptionValues`), so an action only some boards have can go anywhere in
+  the enum. `settings.json` stores actions by name (`src/ButtonActionNames.h`); a new action needs a name there and a
+  line in `ButtonActionOptions::ALL`, whose `static_assert` checks that every action is listed once.
+- A stored action the board does not offer loads as the row's default (`JsonSettingsIO`). A default must not name a
+  board-gated action unless `CrossPointSettings::dropUnsupportedActions()` cleans up after it; `main.cpp` calls it
+  right after `Frontlight.begin()`.
 - `ActivityManager::loop()` resolves a list swipe before a list tap: the SDK reports both for a
   contact whose travel sits near the threshold, and the swipe suppresses the contact when it
   claims it. The light-panel edge swipe goes before both, so a full-screen list does not read it
   as a page-down. `GestureEventManager` takes multi-touch first, then long press before tap, and
   corners before zones, because a corner sits inside a zone.
+- Off the corners, the reader says what a long press lands on (`Activity::longPressSpotAt()`,
+  `LongPressSpot`) before any zone is asked. A link stays the reader's, unclaimed, and its `loop()`
+  follows it as a tap would. A word goes to **Long tap on text** (`gestLongTapText`), which carries
+  the point through `ActivityManager::dispatchButtonActionAt()` so Dictionary looks up that word.
+  Left at *Zone's action*, or bound to Dictionary with no dictionary chosen, the zone answers.
 
 ### Orientation is sampled once
 
@@ -303,11 +313,13 @@ have a selection", not "does it call `drawList`".
 
 ### Point, then confirm
 
-A first tap on a row moves the selection there; a tap on the row already selected runs the action
-(`ListRowTap`, shared by both list paths). A mis-tap costs one more tap instead of an action to
-undo, and the first repaint is the feedback. The activating tap synthesizes a Confirm press rather
-than calling the action, so it runs the screen's own Confirm path. Users can switch to single-tap
-activation (`touchListActivation`).
+With *Select, then activate* (Tap Action, `touchListActivation`), a first tap on a row moves the
+selection there and a tap on the row already selected runs the action (`ListRowTap`, shared by both
+list paths). A mis-tap costs one more tap instead of an action to undo, and the first repaint is
+the feedback. The activating tap synthesizes a Confirm press rather than calling the action, so it
+runs the screen's own Confirm path. A touch board defaults to single-tap activation, *Activate
+immediately* (`CrossPointSettings::applyDeviceTouchDefaults()`), where the first tap is that
+activating tap; a saved choice wins.
 
 Do not act on touch-down. It is reported after 90 ms of contact (`TOUCH_DOWN_SELECT_DELAY_MS`),
 which an ordinary tap exceeds, so moving the selection on touch-down and acting on release costs

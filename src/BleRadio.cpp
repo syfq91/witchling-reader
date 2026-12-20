@@ -183,11 +183,10 @@ bool takePool(StartResult& refusal) {
     refusal = StartResult::BufferBusy;
     return false;
   }
-  // The frame on the panel, then the activity's correction, in the order the screenshot and the light drawer use: in a
-  // book the write buffer holds the pre-rendered next page, which the sync overwrites, and a pre-render left marked
-  // ready makes the next forward turn show the page already on screen. The reader redraws its page and drops it.
-  renderer.syncWriteBufferFromDisplayed();
-  activityManager.prepareFramebufferForCapture();
+  // The frame on the panel, as the screenshot and the light drawer take it: in a book the write buffer holds the
+  // pre-rendered next page, and a pre-render left marked ready after a copy over it makes the next forward turn show
+  // the page already on screen. The reader gives it up for the display's copy, or draws its page again.
+  activityManager.ensureWriteBufferShowsPanel("Radio pool");
   renderer.syncRedRamFromFrameBuffer();
   size_t size = 0;
   uint8_t* const block = renderer.lendSecondaryBufferStanding(&size, &onReclaim);
@@ -236,7 +235,7 @@ void givePoolBack(const PoolHome home) {
   // book that buffer may hold the pre-rendered next page, which the reader draws there while the block is away: the
   // page on the panel goes back first, as takePool() put it there. Without it the block held the next page as the
   // screen's previous frame, and Quick Resume saved that page as the wake's frame (the sleep stops the radio first).
-  if (home == PoolHome::Screen) activityManager.prepareFramebufferForCapture();
+  if (home == PoolHome::Screen) activityManager.ensureWriteBufferShowsPanel("Radio pool back");
   renderer.setSingleBufferFastDiff(false);
   renderer.endStandingLend();
 }
@@ -304,7 +303,7 @@ constexpr char kKeyFileTmp[] = "/.crosspoint/ble-remotes.bin.tmp";
 // write over the other remotes' keys; `len` 0 when there is none.
 bool readKeyFile(uint8_t* data, size_t& len) {
   len = 0;
-  if (!Storage.exists(BleRemoteKeyFile::kPath)) return true;
+  if (!Storage.exists(BleRemoteKeyFile::kPath) && !FileReplace::recover(BleRemoteKeyFile::kPath)) return true;
   HalFile file;
   if (!Storage.openFileForRead("BLE", BleRemoteKeyFile::kPath, file)) return false;
   const size_t size = file.size();
@@ -353,7 +352,7 @@ bool saveKeys(const char* addr, const BleRemoteKeys::KeyTable& keys) {
       written = file.close() && written;
     }
   }
-  if (!written || !FileReplace::replace(kKeyFileTmp, BleRemoteKeyFile::kPath)) {
+  if (!written || !FileReplace::replaceOwn(kKeyFileTmp, BleRemoteKeyFile::kPath)) {
     LOG_ERR("BLE", "could not save %s", BleRemoteKeyFile::kPath);
     if (Storage.exists(kKeyFileTmp)) Storage.remove(kKeyFileTmp);
     return false;
