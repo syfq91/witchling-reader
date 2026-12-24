@@ -13,6 +13,7 @@
 
 #include "HalGPIO.h"
 #include "HalI2cBus.h"
+#include "HalSpiBus.h"
 
 HalPowerManager powerManager;  // Singleton instance
 
@@ -215,10 +216,12 @@ bool HalPowerManager::lightSleep(const HalGPIO& gpio) {
   }
 
   // A performance Lock means a render (or similar) task is mid-flight; light sleep
-  // freezes the whole chip, so it would stall that task. Read without the mutex,
-  // like setPowerSaving(): stale in either direction is acceptable — a stale lock
-  // delays sleeping by one slice, and a Lock acquired after this check freezes that
-  // task for at most one slice (timer wake; RAM and peripheral state are retained).
+  // freezes the whole chip, so it would stall that task. Read without the mutex:
+  // stale in either direction is acceptable — a stale lock delays sleeping by one
+  // slice, and a Lock acquired after this check freezes that task for at most one
+  // slice. Only because the SPI bus is held across the slice (below): the pads do
+  // NOT keep their state while the chip sleeps, so a pass frozen in the middle of a
+  // transfer would see its lines float.
   if (currentLockMode.load(std::memory_order_relaxed) != None) {
     lightSleepStats_.rejLock++;
     return false;
@@ -241,6 +244,15 @@ bool HalPowerManager::lightSleep(const HalGPIO& gpio) {
     return false;
   }
 
+  // The same for the SPI bus the panel shares with an SPI SD card: every SD operation and every panel entry point
+  // takes it (HalSpiBus.h), so holding it here means none is halted in the middle, and one that starts during the
+  // slice waits for it to end. On the C3 the IDF floats every pad while the chip sleeps
+  // (CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND), card select and clock included.
+  const HalSpiBus::TryLock spiBus;
+  if (!spiBus) {
+    lightSleepStats_.rejBus++;
+    return false;
+  }
   // Timer wake keeps the poll cadence bounded: the front/side buttons are ADC
   // resistor-ladder inputs whose pressed levels sit mid-rail, invisible to a
   // digital GPIO wake, so they can only be sampled awake. The power button (a
