@@ -1,9 +1,11 @@
 add_executable(ContentOpfParserTest
   ContentOpfParserTest.cpp
+  ContainerParserTest.cpp
   stubs.cpp
   ${REPO_ROOT}/test/zip_entry_reader/LoggingStub.cpp
   ${REPO_ROOT}/lib/Epub/Epub/parsers/ContentOpfParser.cpp
   ${REPO_ROOT}/lib/Epub/Epub/htmlEntities.cpp
+  ${REPO_ROOT}/lib/Epub/Epub/parsers/ContainerParser.cpp
   ${REPO_ROOT}/lib/FsHelpers/FsHelpers.cpp
 )
 
