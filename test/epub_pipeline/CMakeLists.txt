@@ -137,6 +137,7 @@ add_executable(EpubPipelineTest
   ParsedTextOffsetTest.cpp
   LowHeapLoadTest.cpp
   LongChapterPageTablesTest.cpp
+  LongNamesTest.cpp
   TableCellTextHeapTest.cpp
   BlockImageHeapTest.cpp
   PageHeapTest.cpp
