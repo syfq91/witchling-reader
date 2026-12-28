@@ -992,7 +992,7 @@ class EpubReaderActivity final : public Activity {
   bool restoreCurrentPageToBufferIfPreRendered();
   void renderStatusBar() const;
   // The book percentage and the chapter title the status bar shows; section must be loaded.
-  float statusBarBookPercent() const;
+  ProgressPpb statusBarBookPercent() const;
   std::string chapterTitle() const;
   // The status bar's chapter page counter: the current file's page and total, widened to the
   // whole TOC chapter when that spans several spine items (#325; see ChapterPageSpan).
